@@ -617,7 +617,7 @@ fi
 # `systemctl enable --now ...` flow at the end of this script -- this script
 # still never starts services on its own beyond restoring a previously active
 # unit.
-if (( mig_unit_was_active )); then
+if (( mig_unit_was_active )) && (( mig_unit_parked == 0 )); then
   sudo systemctl start "${MIGRATIONS_UNIT}"
 fi
 
@@ -869,6 +869,12 @@ for unit in \
 done
 
 sudo systemctl daemon-reload
+
+# 2026-12-03: unit を退避した場合、上の開始は unit 未設置で失敗する。
+# unit ループが再設置した後（daemon-reload 後）に、元が active だったときだけ開始する。
+if (( mig_unit_was_active )) && (( mig_unit_parked == 1 )); then
+  sudo systemctl start "${MIGRATIONS_UNIT}"
+fi
 
 echo "binaries and units installed; create /etc/jarvis/bws.env before starting services"
 echo "migrations: install sqlx-cli (cargo-sqlx) on the service PATH before starting policy/context; Wants= will NOT stop them if the migration unit fails"
