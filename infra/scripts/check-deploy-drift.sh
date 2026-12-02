@@ -128,6 +128,11 @@ check_mcp_env() {
     elif [[ "/${base_val}/" == */../* ]]; then
       say "mcp-gw env" "DANGER: E_ENV_INVALID_BASE_DIR (code only; dotdot)"
       danger=1; env_ok=0
+    elif [ ! -d "${base_val}" ]; then
+      # 2026-12-03: 実在しない base を許すと gateway 起動後の tools/call が
+      # canonicalize で失敗する（/opt/jarvis/repo 事件）。配置時に拒否する。
+      say "mcp-gw env" "DANGER: E_ENV_BASE_MISSING (code only)"
+      danger=1; env_ok=0
     fi
   fi
   # --- I56-A: egress にも BASE_DIR と同じ重複拒否 + 最終行のみ検査 ---
@@ -156,7 +161,7 @@ check_mcp_env() {
     fi
   fi
   if [ "$env_ok" -eq 1 ]; then
-    say "mcp-gw env" "OK (last BASE_DIR absolute, non-root, no dotdot; egress single assignment, empty=deny-all or valid host list)"
+    say "mcp-gw env" "OK (last BASE_DIR absolute, non-root, no dotdot, exists; egress single assignment, empty=deny-all or valid host list)"
   fi
 }
 
