@@ -775,7 +775,9 @@ mcp_gw_env_tmp=""
 # I54-B: 配置直後の即時 drift 検査。--env-only でサービス起動状態に依存せず
 # env 自体（最終割り当ての BASE_DIR / egress キー）を検証する。DANGER なら
 # 導入失敗として EXIT trap に .bak の復元を任せる。
-if ! JARVIS_DRIFT_ENV="${MCP_GW_ENV_DST}" bash "${REPO_DIR}/infra/scripts/check-deploy-drift.sh" --env-only; then
+# env は root:root 0600。README の契約どおり事後確認は root で実行する
+# （非 root では E_ENV_UNREADABLE で誤って DANGER になる）。
+if ! sudo env JARVIS_DRIFT_ENV="${MCP_GW_ENV_DST}" bash "${REPO_DIR}/infra/scripts/check-deploy-drift.sh" --env-only; then
   echo "post-install drift check(DANGER) for mcp-gw env; rolling back" >&2
   exit 1
 fi
