@@ -837,14 +837,15 @@ for unit in \
     fi
   fi
   sed_args=()
-  if [[ " ${JARVIS_SERVICE_UNITS[*]} " != *" ${name} "* ]]; then
-    # 認可サービス・migration 以外のみ、従来どおり jarvis -> JARVIS_USER へ置換。
-    sed_args+=(
-      -e "s/^User=jarvis$/User=${JARVIS_USER}/"
-      -e "s/^Group=jarvis$/Group=${JARVIS_USER}/"
-    )
-  fi
-  # 認可サービス・migration は User=/Group= をテンプレートの宣言どおり保持する。
+  # 2026-12-03: サービスアカウントはホスト固有（このホストに jarvis ユーザーは無く、
+  # 従来から koppe で稼働）。User=/Group= は全 unit で JARVIS_USER へ置換する。
+  # drift 検査は User=/Group= を比較対象から除外する。
+  # jarvis -> JARVIS_USER へ置換（全 unit）。
+  sed_args+=(
+    -e "s/^User=jarvis$/User=${JARVIS_USER}/"
+    -e "s/^Group=jarvis$/Group=${JARVIS_USER}/"
+  )
+  # パス・テンプレート由来の置換は全 unit に適用する。
   sed_args+=(
     -e "s|/home/jarvis|/home/${JARVIS_USER}|g"
     -e "/^EnvironmentFile=-\/etc\/jarvis\/op.env/d"

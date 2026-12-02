@@ -287,7 +287,12 @@ done
 unit_repo="$repo/infra/systemd/jarvis-mcp-gw.service"
 unit_sys="${JARVIS_DRIFT_UNIT:-/etc/systemd/system/jarvis-mcp-gw.service}"
 if [ -f "$unit_sys" ] && [ -f "$unit_repo" ]; then
-  if cmp -s "$unit_sys" "$unit_repo"; then say "systemd unit" "OK (same)"; else say "systemd unit" "DIFF"; drift=1; fi
+  # User=/Group= はホスト固有（jarvis ユーザーの有無）なので比較から除外する。
+  if cmp -s <(grep -v -E '^(User|Group)=' "$unit_sys") <(grep -v -E '^(User|Group)=' "$unit_repo"); then
+    say "systemd unit" "OK (same)"
+  else
+    say "systemd unit" "DIFF"; drift=1
+  fi
 else
   say "systemd unit" "MISSING"; drift=1
 fi
