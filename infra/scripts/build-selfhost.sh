@@ -283,6 +283,17 @@ cleanup_selfhost() {
     # misread as a crash residue on the next run. Best-effort like the unmask.
     sudo rm -f "${MASK_MARKER}" 2>/dev/null || true
   fi
+  # 2026-12-03: 退避した既存 unit は、unit ループが再設置しなかった場合だけ戻す。
+  if [[ "${mig_unit_parked:-0}" -eq 1 && -n "${mig_unit_parked_path:-}" ]]; then
+    if [[ -e "${mig_unit_parked_path}" ]]; then
+      if [[ ! -e "/etc/systemd/system/${MIGRATIONS_UNIT:-jarvis-migrations.service}" && ! -L "/etc/systemd/system/${MIGRATIONS_UNIT:-jarvis-migrations.service}" ]]; then
+        sudo mv -- "${mig_unit_parked_path}" "/etc/systemd/system/${MIGRATIONS_UNIT:-jarvis-migrations.service}" 2>/dev/null || true
+      else
+        sudo rm -f -- "${mig_unit_parked_path}" 2>/dev/null || true
+      fi
+      sudo systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+  fi
 }
 trap cleanup_selfhost EXIT
 STAGE_BIN="${STAGE_DIR}/bin"
@@ -434,6 +445,20 @@ if [[ "$(sudo systemctl is-enabled "${MIGRATIONS_UNIT}" 2>/dev/null || true)" ==
   mig_unit_was_masked=1
 fi
 mig_unit_masked=0
+
+# 2026-12-03: 再実行時は /etc/systemd/system/${MIGRATIONS_UNIT} が通常ファイルとして
+# 既に存在し、`systemctl mask` が "File ... already exists" で失敗する。通常ファイルだけを
+# 退避してから mask し、unit ループが再設置しなかった場合（早期 abort）に限り
+# EXIT トラップで元へ戻す。symlink（mask 済み）は対象外。
+mig_unit_parked=0
+mig_unit_path="/etc/systemd/system/${MIGRATIONS_UNIT}"
+mig_unit_parked_path=""
+if [[ -f "${mig_unit_path}" && ! -L "${mig_unit_path}" ]]; then
+  mig_unit_parked=1
+  mig_unit_parked_path="${mig_unit_path}.selfhost-parked-$$"
+  sudo mv -- "${mig_unit_path}" "${mig_unit_parked_path}"
+fi
+
 # Only stop a unit systemd actually knows about. On a first install this script
 # generates and loads the unit later (unit loop + daemon-reload below), so a
 # `stop` here would fail with "Unit not found" and abort before any write. A
