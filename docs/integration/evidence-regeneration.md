@@ -575,24 +575,27 @@ CI / Makefile に既知脆弱性の検出ゲートが無く、`Cargo.lock` に�
 [audit.toml](../../audit.toml) の `[advisories].ignore` にのみ記録する。
 スクリプト側には ignore を持たせない。
 
-- patch 版のある 8 件（tokio / rustls / rustls-webpki / webpki-roots /
-  rustix / pulldown-cmark / ctutils / ui heapless）は ignore しない。
-  `Cargo.lock` を patch 版へ更新して解消するのが先決。
-- major 更新待ち（hickory 0.26 / rsa 0.10 / rmcp 3.9）は一時 ignore。
-  各エントリに理由と再評価日（2026-12-20T00:00:00+09:00）をコメントで
-  添える。期限までに major 更新を完了するか、継続理由を更新する。
-  理由の無い ignore は削除する。
-- unmaintained 16 件（主に `ui/Cargo.lock`）は情報警告として扱い、
-  `--deny` を付けない方針で許容する。脆弱性（vulnerability）は引き続き
-  fail-closed で拒否する。
-- `cargo-audit` の `ignore` は RUSTSEC-ID 文字列のみに一致する。現行
-  `audit.toml` に `TODO-RUSTSEC-*` のプレースホルダは残っておらず、すべて
-  `cargo audit --no-fetch --file rust/Cargo.lock --json` の実測出力から
-  転記した具体 ID（`RUSTSEC-<year>-<num>`）が列挙されている。新規追加時も
-  ID は推測せず実測出力から取得し、理由と再評価日をコメントで添えること。
-  スクリプトが `--ignore` へ渡すのはこの形式の ID だけなので、形式が崩れた
-  トークンは抑制されず未対応 advisory として検出される（fail-open には
-  ならないが、意図した抑制が効かない点に注意）。
+- 2026-12-04 の再評価で、当時の ignore 31 件を全件削除した。脆弱性 29 件は
+  依存更新（hickory 0.25 系の除去、rustls 0.23 系への統一、sqlx 0.9.1、
+  rmcp 3.12.1、webpki-root-certs 1.0.12）で解消し、`rust/Cargo.lock` の
+  vulnerability は 0 件になった。残る 2 件は ignore 不要と判断した
+  （`RUSTSEC-2026-0249` は withdrawn、`RUSTSEC-2025-0134` は unmaintained
+  警告のみ）。
+- patch 版のある advisory は ignore せず、`Cargo.lock` を patch 版へ更新して
+  解消するのが先決。major 更新が必要な場合も、完了後は ignore を削除する。
+- 一時 ignore を追加する場合のみ、対象 vulnerability の RUSTSEC ID を
+  `cargo audit --json` の実測出力から転記し、理由・影響・解除条件と
+  `# 再評価日: <RFC3339>` をコメントで添える。gate は ignore が 1 件以上の
+  ときだけ日付を検証し、欠落・不正・期限超過を fail-closed にする
+  （ignore が空なら日付は不要）。理由の無い ignore は削除する。
+- unmaintained / unsound / notice（主に `ui/Cargo.lock`）は情報警告として
+  扱い、`--deny` を付けない方針で許容する。脆弱性（vulnerability）は
+  引き続き fail-closed で拒否する。
+- `cargo-audit` の `ignore` は RUSTSEC-ID 文字列のみに一致する。新規追加時も
+  ID は推測せず実測出力から取得する。スクリプトが `--ignore` へ渡すのは
+  `RUSTSEC-<year>-<num>` 形式の ID だけなので、形式が崩れたトークンは抑制
+  されず未対応 advisory として検出される（fail-open にはならないが、
+  意図した抑制が効かない点に注意）。
 - この契約（`--ignore` の明示渡しとプレースホルダ不在）は
   [test-legacy-guards.sh](../../ci/scripts/test-legacy-guards.sh) の静的ガード
   で回帰される（`make safety-test` / `make ci-local` 経由）。

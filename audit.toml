@@ -14,75 +14,35 @@
 #   本監査の対象外である。その exact pin 方針はルート Makefile（I84-A /
 #   I85-C）に記録済みであり、ここでは値や秘密情報を記載しない。
 #
-# 一時 ignore の根拠（Round 87/88 実測）:
-#   patch 版が無い major 更新待ちのため、アップグレード完了まで抑制する。
-#   patch 版のある 8 件（tokio / rustls 0.23 / rustls-webpki 0.103 /
-#   webpki-roots 1.0 / rustix / pulldown-cmark / ctutils / ui heapless）は
-#   Cargo.lock を更新済みのため ignore しない。
-#   全 ID は `cargo audit --no-fetch --file rust/Cargo.lock --json` の
-#   実測出力から転記した（推測していない）。
+# 2026-12-04 再評価（ignore 31 件を全件見直し）:
+#   全 31 件を ignore から削除した。脆弱性 29 件は依存更新で解消し、残る 2 件は
+#   ignore 自体が不要と判断した。
+#     - RUSTSEC-2026-0249 (smartstring): advisory が 2026-12-03 に withdrawn。
+#     - RUSTSEC-2025-0134 (rustls-pemfile): unmaintained 警告のみで、gate は
+#       vulnerability 以外で失敗しない。該当依存も rustls 0.23 系へ更新済み。
+#   解消に用いた主な更新:
+#     - hickory 0.25 系: testcontainers 0.28（bollard 0.21）で reqwest 0.12 の
+#       hickory-dns 経路が消え、17 件が lock から除去。
+#     - rustls 0.22 / rustls-webpki 0.102 / rustls-pemfile:
+#       tokio-tungstenite 0.30 と testcontainers 0.28 で 0.23 系へ統一。
+#     - rsa 0.9 / libsqlite3-sys 0.30: sqlx 0.9.1（rsa 0.10、
+#       libsqlite3-sys 0.40）へ更新。
+#     - rmcp 0.3: rmcp 3.12.1 と reqwest 0.13 へ更新（DNS rebinding と
+#       無制限バッファの 2 件を解消）。
+#     - webpki-root-certs 1.0.9: 1.0.12 へ更新。
+#   再評価時点の残件は vulnerability 0 件（rust/Cargo.lock）。
 #
-# 再評価日: 2026-12-20T00:00:00+09:00（全エントリ共通）。
-# 期限までに major 更新（hickory 0.26 / rsa 0.10 / rmcp 3.9）を完了するか、
-# 抑制を継続する理由を更新すること。理由の無い ignore は削除する。
+# 一時 ignore の追加ルール:
+#   - 対象 vulnerability の RUSTSEC ID は `cargo audit --json` の実測出力から
+#     転記する（推測しない）。
+#   - 各エントリに理由・影響・解除条件をコメントで添える。
+#   - ファイル内に `# 再評価日: <RFC3339>` を 1 行だけ置く。gate は ignore が
+#     1 件以上あるときだけこの日付を検証し、欠落・不正・期限超過を
+#     fail-closed にする（ignore が空なら日付は不要）。
+#   - 期限までに解除条件を満たすか、継続理由を更新する。根拠の無い ignore は
+#     削除する。
 [advisories]
-ignore = [
-  # hickory-proto/resolver 0.25.2: DNSSEC 検証系 17 件。0.26 系（hickory-net
-  # へ検証ロジック移動）への major 更新が必要。patch 版なし。
-  "RUSTSEC-2026-0118",
-  "RUSTSEC-2026-0119",
-  "RUSTSEC-2026-0487",
-  "RUSTSEC-2026-0489",
-  "RUSTSEC-2026-0490",
-  "RUSTSEC-2026-0491",
-  "RUSTSEC-2026-0504",
-  "RUSTSEC-2026-0505",
-  "RUSTSEC-2026-0511",
-  "RUSTSEC-2026-0512",
-  "RUSTSEC-2026-0514",
-  "RUSTSEC-2026-0530",
-  "RUSTSEC-2026-0531",
-  "RUSTSEC-2026-0532",
-  "RUSTSEC-2026-0549",
-  "RUSTSEC-2026-0550",
-  "RUSTSEC-2026-0551",
-
-  # rsa 0.9.10: timing 系。0.10 への major 更新で解消見込み。
-  "RUSTSEC-2023-0071",
-
-  # rmcp 0.3.2: DNS rebinding（8.8）と無制限レスポンスバッファ（6.5）。
-  # 3.9 への major 更新で解消見込み。移行完了まで一時抑制。
-  "RUSTSEC-2026-0189",
-  "RUSTSEC-2026-0462",
-
-  # 旧 rustls 0.22.4 / rustls-webpki 0.102.8: 推移依存として残存。
-  # 新しい 0.23.46 / 0.103.16 へは更新済みだが、古い系統を保持する
-  # 直接依存は jarvis-event の tokio-tungstenite 0.21.0
-  # (rustls-tls-native-roots) であり、axum 0.7 ではない。0.21 系を
-  # 使う tungstenite の更新を待つ一時抑制（再評価 2026-12-20）。
-  "RUSTSEC-2026-0346",
-  "RUSTSEC-2026-0349",
-  "RUSTSEC-2026-0049",
-  "RUSTSEC-2026-0098",
-  "RUSTSEC-2026-0099",
-  "RUSTSEC-2026-0104",
-  "RUSTSEC-2026-0382",
-  "RUSTSEC-2026-0383",
-
-  # libsqlite3-sys 0.30.1: patch 版が無く major 更新待ち。
-  "RUSTSEC-2026-0459",
-
-  # smartstring 1.0.1: Hickory (DNS) 系の推移依存で unmaintained 相当の
-  # advisory。修正版が無く hickory 0.26 系 major 更新（上記 DNSSEC 17 件と
-  # 同一の更新経路）を待つ。patch 版なし・一時抑制、再評価日は共通の
-  # 2026-12-20T00:00:00+09:00。
-  "RUSTSEC-2026-0249",
-
-  # rustls-pemfile 2.2.0: unmaintained 相当の advisory。修正版が無く、
-  # TLS スタック（rustls）側の主要更新を待つ一時抑制。再評価日は共通の
-  # 2026-12-20T00:00:00+09:00。
-  "RUSTSEC-2025-0134",
-]
+ignore = []
 
 # unmaintained / unsound / notice は情報警告として扱い、既定では終了コードを
 # 変えない（--deny を付けない）。ui 側の allowed warnings はこの方針で許容する。

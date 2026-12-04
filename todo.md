@@ -18,7 +18,7 @@ generated:
 
 - `betterleaks git`（全コミット）: 14 件検出、すべて `generic-credential-uri`。`betterleaks dir .` の追跡対象: 8 件。いずれもテスト用固定プローブ／doc サンプル（`user:token@host` / `svc:pw` / `policy:probe-secret` / `admin:s3cr3t` / `admin:I51A-do-not-log`）で実機の秘密情報ではない。HEAD の該当行を確認済み（builder.rs:4174 / main.rs 各:193-198 / grpc.rs:786 / persistence.rs:1642 / http.rs:1118）。
 - 既存の `ci/scripts/secret_scan.py` がこれらプレースホルダを「known-safe」と分類し CI 最終ゲートとして機能しているため、Betterleaks を CI へ追加すると誤検知で失敗する。方針: `.pre-commit-config.yaml`（betterleaks v1.10.1 ピン）を pre-commit 主軸として追加し、CI ゲートは既存 `make secret-scan` を維持。Betterleaks の CI 追加は allowlist 設計が必要なため見送り。
-- 再評価日 2026-12-20 の major 更新（hickory / rsa / rmcp / tokio-tungstenite）は現状 2026-11-23 で日付前につき保留。
+- 再評価日 2026-12-20 の major 更新（hickory / rsa / rmcp / tokio-tungstenite）は 2026-12-04 に完了し、audit.toml の ignore は 0 件になった。
 - `panic=abort` 解除（release profile）は本番バイナリのクラッシュ挙動が変わるため保留。
 - P0 ガード既定反転（require_approval_api_token / require_server_side_principal / require_kill_switch_admin_token 等）は、トークン未設定の実機で起動失敗するリスクがあるため、実機への値投入確認まで保留（opt-in 実装は維持）。
 - 上記以外の、**repo 内で完結し標準検証ループ（fmt/check/test/clippy/ci-local/secret-scan）で検証可能な設計判断・コード修正**はエージェント判断で実施する。
@@ -2400,9 +2400,13 @@ Runtime Proof付きで集約した。根拠は各項目の `path:line` を参照
 
 ### Round 88 の残り指摘（未対応）
 
-- [ ] major 更新待ち（audit.toml の ignore 実エントリ 31 件。旧記録の「29件」は実数と不一致 — 2026-11-28 R1-arch で訂正）の解消（hickory 0.26 / rsa 0.10 / rmcp 3.9 /
-      旧 rustls 0.22 系統 / libsqlite3-sys）— 再評価 2026-12-20。
-  - 2026-11-22 重複整理: 同一内容12件を1件へ統合。再評価日 2026-12-20 までは現状維持（advisory DB 更新と major 更新は外部依存・設計判断）。
+- [x] major 更新待ち（audit.toml の ignore 実エントリ 31 件。旧記録の「29件」は実数と不一致 — 2026-11-28 R1-arch で訂正）の解消（hickory 0.26 / rsa 0.10 / rmcp 3.9 /
+      旧 rustls 0.22 系統 / libsqlite3-sys）— 2026-12-04 完了。
+  - testcontainers 0.28（bollard 0.21）で hickory 0.25 系、tokio-tungstenite 0.30 で
+    旧 rustls 0.22 系を lock から除去。sqlx 0.9.1（rsa 0.10 / libsqlite3-sys 0.40）、
+    rmcp 3.12.1 + reqwest 0.13、webpki-root-certs 1.0.12 へ更新。ignore 31 件を全削除し、
+    `cargo audit` の vulnerability は 0 件（`make check-dependency-audit` ok=2）。
+  - 2026-11-22 重複整理: 同一内容12件を1件へ統合。
 - [x] CI runner への cargo-audit 0.23.0 固定導入（冪等チェック付き、呼び出し側
       extra_gates）。共有 workflow は別リポジトリのため呼び出し側を選択。
 
@@ -2742,10 +2746,13 @@ Runtime Proof付きで集約した。根拠は各項目の `path:line` を参照
 - [x] rust-script メタ依存の監査範囲明記 — 2026-11-23 方針委譲で対応済み。audit.toml:10-15 と check-dependency-audit.sh:11 に「cargo audit 対象は rust/Cargo.lock と ui/Cargo.lock のみ、rust-script の cargo メタブロック依存は対象外・exact pin 方針は Makefile に記録済み」を明記。fail-closed ロジック不変、`make check-dependency-audit` ok=2。
 - [x] audit.toml 再評価日の期限検証 — 2026-11-22 対応済み。`check-dependency-audit.sh:85-104` が `# 再評価日: <RFC3339>` をパースし、現在日時が超過なら `AUDIT_IGNORE_EXPIRED`、行欠落・パース不能も fail-closed（`AUDIT_REVIEW_DATE_MISSING` / `AUDIT_REVIEW_DATE_INVALID`）。値は失敗出力に含めない。現在 2026-11-23 は期限 2026-12-20 前でゲート結果不変。根拠 `ci/scripts/check-dependency-audit.sh:12-15,35-41,85-104` / V-116 / confirmed。
   - 検証: `bash -n` exit 0、`shellcheck` exit 0、`make check-dependency-audit` ok=2、`make ci-local` all gates passed。
-- [ ] **tokio-tungstenite 0.21.0 が古い TLS スタックを保持** —
+- [x] **tokio-tungstenite 0.21.0 が古い TLS スタックを保持** —
   `rust/jarvis-event/Cargo.toml:54`, `rust/Cargo.lock:4910-4923,3796-3806` /
   R4-DP01 / confirmed。0.26 系への更新で rustls 0.22 系統を排除できる。
   - 2026-11-22 並列 Verify（V-130）: 未解決（再評価 2026-12-20 待ち）。tokio-tungstenite 0.21.0（jarvis-event/Cargo.toml:54, Cargo.lock:4910-4923）が rustls 0.22.4 系統を保持。audit.toml:51-55 のコメントは原因を axum ではなく tokio-tungstenite と訂正済みで、0.22+ 更新は再評価日まで抑制。
+  - 2026-12-04 完了: tokio-tungstenite 0.30.0 へ更新（`Message::Text` は Utf8Bytes 化）。
+    rustls 0.22.4 / rustls-webpki 0.102.8 / rustls-pemfile は lock から消え、
+    rustls 0.23.46 系に統一。`cargo check -p jarvis-event` 成功。
 - [x] **仕様内の証跡ファイル名・ハッシュが実在値と不一致（2 仕様）** — 2026-11-22 対応済み。根本原因は、仕様本文に自身の `spec_hash` を記載するとその記述自体が hash を変える自己言及的構造だったため、仕様から `spec_hash` 数値と証跡ファイル名を削除し、`evidence/index.md` の `[run-*]` 定義を権威へ集約（UI/policy 両仕様）。spec_hash 再計算に伴い両証跡を `test-run-20261120-035fb8483fb1.json` / `test-run-20261120-24de84a91940.json` へ rename し、`test_basis_ref.spec_hash` / `notes` / index を同期。さらに `Makefile:check-evidence-counts` のファイル名ハードコードを廃し、index の `[run-<name>]:` 定義から動的解決するよう変更（双重管理の解消）。根拠
   `specs/test-ui.md:419-425`, `specs/test-policy-approval.md:419-428`, `evidence/index.md:29-34`, `Makefile:104-114` / R1-ST09 / confirmed。
   - 検証: 5件の `--check` すべて MATCH、`make check-evidence` ok=6 errors=0、`make safety-test` ok=435 fail=0、`make ci-local` all gates passed、`make secret-scan` exit 0。git は旧→新ファイルを rename として検出。

@@ -34,12 +34,13 @@
 #   * We do NOT allow fetch implicitly during a scan, and we do NOT downgrade
 #     a real advisory finding to UNVERIFIED.
 #   * Temporary --ignore entries share the common re-evaluation date recorded
-#     in audit.toml (`# 再評価日: <RFC3339>`). The gate parses that single line
-#     with GNU date and compares it with the current time before any fetch or
-#     scan: a past deadline is AUDIT_IGNORE_EXPIRED, a missing line is
-#     AUDIT_REVIEW_DATE_MISSING and an unparsable line is
-#     AUDIT_REVIEW_DATE_INVALID. All three fail closed, and no date value is
-#     ever printed in the failure output.
+#     in audit.toml (`# 再評価日: <RFC3339>`). When at least one ignore exists
+#     the gate parses that single line with GNU date and compares it with the
+#     current time before any fetch or scan: a past deadline is
+#     AUDIT_IGNORE_EXPIRED, a missing line is AUDIT_REVIEW_DATE_MISSING and an
+#     unparsable line is AUDIT_REVIEW_DATE_INVALID. All three fail closed, and
+#     no date value is ever printed in the failure output. With an empty ignore
+#     list no date is required.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -86,22 +87,35 @@ for lock in "${LOCK_FILES[@]}"; do
   [ -f "$lock" ] || fail AUDIT_LOCKFILE_MISSING
 done
 
-# Temporary suppressions are time-boxed: audit.toml records one common
-# re-evaluation date (`# 再評価日: <RFC3339>`). Check it before any fetch, DB
-# freshness handling or scan, so an unreviewed ignore can never reach a scan.
-# Missing/unparsable dates are fail-closed too; the failure tokens are fixed
-# and never include the parsed value.
-review_deadline="$(sed -n 's/^[[:space:]]*#[[:space:]]*再評価日:[[:space:]]*\([0-9][^[:space:]（]*\).*/\1/p' "$CONFIG_FILE" | head -n 1)"
-[ -n "$review_deadline" ] || fail AUDIT_REVIEW_DATE_MISSING
-if ! deadline_epoch="$(date -d "$review_deadline" +%s 2>/dev/null)"; then
-  fail AUDIT_REVIEW_DATE_INVALID
-fi
-case "$deadline_epoch" in
-  ''|*[!0-9]*) fail AUDIT_REVIEW_DATE_INVALID ;;
-esac
-now_epoch="$(date +%s)"
-if [ "$now_epoch" -gt "$deadline_epoch" ]; then
-  fail AUDIT_IGNORE_EXPIRED
+# cargo-audit 0.23 does not auto-discover audit.toml from the CWD. Extract the
+# documented suppressions and pass them explicitly as --ignore so the
+# version-controlled file is the single source of truth for both the IDs and
+# their rationale.
+ignore_args=()
+while IFS= read -r advisory_id; do
+  [ -n "$advisory_id" ] || continue
+  ignore_args+=(--ignore "$advisory_id")
+done < <(sed -n 's/^[[:space:]]*"\(RUSTSEC-[0-9]\{4\}-[0-9]\{4\}\)".*/\1/p' "$CONFIG_FILE")
+
+# Temporary suppressions are time-boxed: when at least one ignore exists,
+# audit.toml must record one common re-evaluation date
+# (`# 再評価日: <RFC3339>`); an empty ignore list needs no date. Check it before
+# any fetch, DB freshness handling or scan, so an unreviewed ignore can never
+# reach a scan. Missing/unparsable dates are fail-closed too; the failure
+# tokens are fixed and never include the parsed value.
+if [ "${#ignore_args[@]}" -gt 0 ]; then
+  review_deadline="$(sed -n 's/^[[:space:]]*#[[:space:]]*再評価日:[[:space:]]*\([0-9][^[:space:]（]*\).*/\1/p' "$CONFIG_FILE" | head -n 1)"
+  [ -n "$review_deadline" ] || fail AUDIT_REVIEW_DATE_MISSING
+  if ! deadline_epoch="$(date -d "$review_deadline" +%s 2>/dev/null)"; then
+    fail AUDIT_REVIEW_DATE_INVALID
+  fi
+  case "$deadline_epoch" in
+    ''|*[!0-9]*) fail AUDIT_REVIEW_DATE_INVALID ;;
+  esac
+  now_epoch="$(date +%s)"
+  if [ "$now_epoch" -gt "$deadline_epoch" ]; then
+    fail AUDIT_IGNORE_EXPIRED
+  fi
 fi
 
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
@@ -143,15 +157,6 @@ else
     unverified AUDIT_DB_UNVERIFIED
   fi
 fi
-
-# cargo-audit 0.23 does not auto-discover audit.toml from the CWD. Extract the
-# documented temporary suppressions and pass them explicitly as --ignore so
-# the version-controlled rationale is the single source of truth.
-ignore_args=()
-while IFS= read -r advisory_id; do
-  [ -n "$advisory_id" ] || continue
-  ignore_args+=(--ignore "$advisory_id")
-done < <(sed -n 's/^[[:space:]]*"\(RUSTSEC-[0-9]\{4\}-[0-9]\{4\}\)".*/\1/p' "$CONFIG_FILE")
 
 for lock in "${LOCK_FILES[@]}"; do
   echo "== dependency audit: $lock =="
