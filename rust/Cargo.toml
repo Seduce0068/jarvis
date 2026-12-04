@@ -79,23 +79,23 @@ tonic-prost-build = "0.14"
 #   コンパイル時間・Heavy 依存が増加する（実測値は未確認）。
 axum = { version = "0.7", features = ["tracing"] }
 # tower-http は参照0のため削除。CORS / trace / body-limit ミドルウェアを追加するなら再宣言。
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 futures-util = "0.3"
 
 # Policy / Auth
 cedar-policy = "4.13"
 casbin = "2.0"
 
-# MCP - use older stable version that works
-rmcp = { version = "0.3", features = [
+# MCP - rmcp 3.x (audit: RUSTSEC-2026-0189 / -0462 fixed in >= 3.9.0)
+rmcp = { version = "3", features = [
     "server",
     "client",
     "transport-io",
     # `transport-child-process` / `transport-sse-client` は参照0のため削除。
     # stdio 子プロセス transport / SSE client を導入するなら再宣言。
-    # `transport-streamable-http-client` と `reqwest` はテストで使用するため維持。
+    # `transport-streamable-http-client-reqwest` と `reqwest` はテストで使用するため維持。
     "transport-streamable-http-server",
-    "transport-streamable-http-client",
+    "transport-streamable-http-client-reqwest",
     "reqwest",
 ] }
 
@@ -105,32 +105,14 @@ deadpool-postgres = "0.14"
 tokio-postgres = { version = "0.7", features = ["with-serde_json-1", "with-uuid-1", "with-chrono-0_4"] }
 
 # Vector DB
-# I84-A: `version = "1.10"` (^1.10) は 1.19.0 へ解決し、reqwest 0.13.5 を推移的に
-# 混入させていた（Cargo.lock:3242-3263）。再現性・監査性のため exact pin
-# (`=1.19.0`) を採用した。lock 上の解決版は既に 1.19.0 なので Cargo.lock の
-# 差分は無く、`cargo check/test --locked` の整合も変わらない。
-# reqwest major 重複の共存理由と影響（axum 共存メモ :65-79 と同形式）:
-# - 0.12.28 は workspace 直接依存（default-features = false, json + rustls-tls）。
-#   0.13.5 は qdrant-client 1.19.0 が内部で要求する推移依存（Cargo.lock:3531 / :3578）。
+# I84-A: exact pin (`=1.19.0`) は再現性・監査性のため維持する。
+# reqwest の版統合（2026-12-04）:
+# - 以前は workspace 直接依存が 0.12、qdrant-client 1.19 が 0.13 を要求し、
+#   rmcp 0.3 と testcontainers 0.20 も 0.12 系を保持していた。
+# - rmcp 3.12.1（reqwest 0.13）と testcontainers 0.28（bollard 0.21）へ
+#   更新したことで 0.12 系は lock から消え、workspace も 0.13 に統一した。
 # - 直接依存する 4 crate（jarvis-event / jarvis-policy / jarvis-context /
-#   jarvis-mcp-gw）はすべて `reqwest = { workspace = true }`。0.12 -> 0.13 への
-#   統一は breaking change を伴い、http / sandbox / egress の実装と lock の
-#   再解決を要する。本作業は manifest/lock のみが担当範囲のため、型整合を検証
-#   できないため、低コストで安全な exact pin を選択した（方針として記録）。
-# - 影響: base 0.22.1/0.23.1、wasm-streams 0.4.2/0.5.0、
-#   rustls-platform-verifier（0.13 側のみ）等が重複し、バイナリサイズ・
-#   コンパイル時間が増加する。実測値は未確認（axum メモと同様）。
-# I85-B 再評価（2026-11-20、manifest/lock のみ担当・shell 検証不可）:
-# - Cargo.lock 照合で reqwest 0.12.28 は上記 4 crate に加え rmcp 0.3
-#   (:3683) と testcontainers 0.20 (:4701) からも要求されている。
-#   workspace の reqwest を 0.13 へ上げてもこれら 2 crate は 0.12 系に
-#   留まり、「0.12 系が lock から消える」条件は workspace 単独では成立しない。
-# - 0.13.5 は qdrant-client に加え opentelemetry-http / opentelemetry-otlp
-#   0.33.1 (:2757 / :2773) からも要求され、major 重複は既に広範。
-# - 0.12 -> 0.13 は breaking change で 4 crate の利用側実装の型整合を要するが、
-#   本担当はサービス側ソース編集・shell 実行が禁止され cargo check で
-#   検証できない。優先度低のため現状維持（exact pin + 共存）を選択。
-#   Cargo.lock は未変更。
+#   jarvis-mcp-gw）はすべて `reqwest = { workspace = true }` を使う。
 qdrant-client = { version = "=1.19.0", features = ["reqwest", "uuid"] }
 
 # Object Storage

@@ -33,7 +33,7 @@
 
 use crate::error::McpGatewayError;
 use anyhow::{Context, Result};
-use rmcp::model::{CallToolRequestParam, PaginatedRequestParam};
+use rmcp::model::{CallToolRequestParams, PaginatedRequestParams};
 use rmcp::service::RunningService;
 use rmcp::transport::IntoTransport;
 use rmcp::{RoleClient, ServiceExt};
@@ -51,10 +51,10 @@ const SERVER_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Upper bound for the `tools/list` discovery phase of registration.
 ///
-/// `rmcp` 0.3.2's `Peer::list_all_tools` follows `next_cursor` until the server
-/// stops returning one, so a slow or adversarial upstream can otherwise block
-/// registration indefinitely. Discovery gets its own deadline; expiry aborts
-/// the registration (fail closed) instead of leaving a half-registered server.
+/// `rmcp`'s `Peer::list_all_tools` follows `next_cursor` up to its own default
+/// page cap, so a slow upstream can still block registration indefinitely.
+/// Discovery gets its own deadline; expiry aborts the registration (fail
+/// closed) instead of leaving a half-registered server.
 const TOOL_DISCOVERY_TIMEOUT: Duration = SERVER_REGISTRATION_TIMEOUT;
 
 /// Maximum number of `tools/list` pages followed during discovery. A server
@@ -455,8 +455,9 @@ impl Gateway {
             .with_context(|| format!("MCP server '{name}' did not initialize in time"))?
             .with_context(|| format!("MCP server '{name}' initialization failed"))?;
 
-        // `list_all_tools()` (rmcp 0.3.2) follows `next_cursor` with no bound,
-        // so a slow upstream or one that keeps changing the cursor could block
+        // `list_all_tools()` (rmcp 3.12.1) applies a default page cap, but the
+        // gateway needs its own deadline plus page/tool caps, so a slow
+        // upstream or one that keeps changing the cursor cannot block
         // registration forever. Drive pagination ourselves with an explicit
         // deadline plus page/tool caps. Any failure here aborts registration:
         // `client` is dropped (cancelling its background task and transport)
@@ -467,7 +468,7 @@ impl Gateway {
             let mut cursor = None;
             for page in 0..MAX_DISCOVERY_PAGES {
                 let result = peer
-                    .list_tools(Some(PaginatedRequestParam { cursor }))
+                    .list_tools(Some(PaginatedRequestParams::default().with_cursor(cursor)))
                     .await
                     .with_context(|| format!("tools/list page {page} failed"))?;
                 // Check the incoming page against the cap *before* extending
@@ -594,22 +595,21 @@ async fn call_registered_tool(
         }
     };
 
+    let request = match arguments {
+        Some(arguments) => CallToolRequestParams::new(tool.to_string()).with_arguments(arguments),
+        None => CallToolRequestParams::new(tool.to_string()),
+    };
+
     let timeout = Duration::from_millis(tool_config.timeout_ms);
-    let result = tokio::time::timeout(
-        timeout,
-        server.client.peer().call_tool(CallToolRequestParam {
-            name: tool.to_string().into(),
-            arguments,
-        }),
-    )
-    .await
-    .with_context(|| {
-        format!(
-            "MCP tool '{tool}' timed out after {}ms",
-            tool_config.timeout_ms
-        )
-    })?
-    .with_context(|| format!("MCP tool '{tool}' call failed"))?;
+    let result = tokio::time::timeout(timeout, server.client.peer().call_tool(request))
+        .await
+        .with_context(|| {
+            format!(
+                "MCP tool '{tool}' timed out after {}ms",
+                tool_config.timeout_ms
+            )
+        })?
+        .with_context(|| format!("MCP tool '{tool}' call failed"))?;
 
     let value = serde_json::to_value(&result)?;
     if result.is_error.unwrap_or(false) {

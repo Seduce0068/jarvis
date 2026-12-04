@@ -64,12 +64,14 @@ pub fn router(gateway: Arc<McpGateway>) -> Router {
         gateway.clone(),
         gateway.mcp_principal().to_string(),
     );
-    let mcp_service: StreamableHttpService<crate::mcp_server::JarvisMcpServer> =
-        StreamableHttpService::new(
-            move || Ok(mcp_server.clone()),
-            Arc::new(LocalSessionManager::default()),
-            StreamableHttpServerConfig::default(),
-        );
+    let mcp_service: StreamableHttpService<
+        crate::mcp_server::JarvisMcpServer,
+        LocalSessionManager,
+    > = StreamableHttpService::new(
+        move || Ok(mcp_server.clone()),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default(),
+    );
 
     // Only the data-plane endpoints are gated. `/health`, `/metrics` and the
     // approval flow (served by jarvis-policy under its own

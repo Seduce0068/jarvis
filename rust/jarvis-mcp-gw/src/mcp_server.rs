@@ -25,8 +25,8 @@
 use crate::McpGateway;
 use jarvis_core::INTERNAL_GATEWAY_ERROR_MESSAGE as INTERNAL_ERROR_MESSAGE;
 use rmcp::model::{
-    CallToolRequestParam, CallToolResult, Content, Implementation, ListToolsResult,
-    PaginatedRequestParam, ServerCapabilities, ServerInfo, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
@@ -207,20 +207,16 @@ fn client_facing_tool_error(error: &anyhow::Error) -> String {
 }
 
 impl ServerHandler for JarvisMcpServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo {
-            instructions: Some(
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_instructions(
                 "JARVIS tool gateway. Every tool call is policy-checked and \
-                 allowlist-gated before it runs."
-                    .to_string(),
-            ),
-            capabilities: ServerCapabilities::builder().enable_tools().build(),
-            server_info: Implementation {
-                name: "jarvis-mcp-gw".into(),
-                version: env!("CARGO_PKG_VERSION").into(),
-            },
-            ..Default::default()
-        }
+                 allowlist-gated before it runs.",
+            )
+            .with_server_info(Implementation::new(
+                "jarvis-mcp-gw",
+                env!("CARGO_PKG_VERSION"),
+            ))
     }
 
     /// Lists every tool available to the endpoint principal.
@@ -234,7 +230,7 @@ impl ServerHandler for JarvisMcpServer {
     /// implementation for a small, config-bounded tool list.
     async fn list_tools(
         &self,
-        _request: Option<PaginatedRequestParam>,
+        _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         Ok(ListToolsResult::with_all_items(self.tools().await))
@@ -242,9 +238,9 @@ impl ServerHandler for JarvisMcpServer {
 
     async fn call_tool(
         &self,
-        request: CallToolRequestParam,
+        request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<CallToolResponse, McpError> {
         let tool = request.name.to_string();
         let args = request.arguments.map(Value::Object).unwrap_or(Value::Null);
         match self
@@ -263,22 +259,25 @@ impl ServerHandler for JarvisMcpServer {
                 // future backend returns one as a success value.
                 Ok(mcp_result) if mcp_result.is_error.unwrap_or(false) => {
                     tracing::error!(tool = %tool, "backend returned an is_error result");
-                    Ok(CallToolResult::error(vec![Content::text(
+                    Ok(CallToolResult::error(vec![ContentBlock::text(
                         UPSTREAM_ERROR_MESSAGE.to_string(),
-                    )]))
+                    )])
+                    .into())
                 }
-                Ok(mcp_result) => Ok(mcp_result),
-                Err(_) => Ok(CallToolResult::success(vec![Content::text(
+                Ok(mcp_result) => Ok(mcp_result.into()),
+                Err(_) => Ok(CallToolResult::success(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string()),
-                )])),
+                )])
+                .into()),
             },
             // Execution failures (policy, allowlist, transport) are tool
             // errors per the MCP spec, not protocol errors. Classify by type
             // so internal detail stays server-side and callers only see a
             // fixed phrase.
-            Err(error) => Ok(CallToolResult::error(vec![Content::text(
+            Err(error) => Ok(CallToolResult::error(vec![ContentBlock::text(
                 client_facing_tool_error(&error),
-            )])),
+            )])
+            .into()),
         }
     }
 }
@@ -564,13 +563,11 @@ requires_approval = true
 
         let result = client
             .peer()
-            .call_tool(CallToolRequestParam {
-                name: "filesystem.read".into(),
-                arguments: Some(serde_json::Map::from_iter([(
-                    "path".into(),
-                    json!("/tmp/example"),
-                )])),
-            })
+            .call_tool(
+                CallToolRequestParams::new("filesystem.read").with_arguments(
+                    serde_json::Map::from_iter([("path".into(), json!("/tmp/example"))]),
+                ),
+            )
             .await
             .expect("tools/call returns");
 
@@ -588,10 +585,9 @@ requires_approval = true
         // principal; the allowlist does not. The allowlist layer must deny.
         let result = client
             .peer()
-            .call_tool(CallToolRequestParam {
-                name: "git.commit".into(),
-                arguments: Some(serde_json::Map::new()),
-            })
+            .call_tool(
+                CallToolRequestParams::new("git.commit").with_arguments(serde_json::Map::new()),
+            )
             .await
             .expect("denial is reported as a tool result");
         assert_eq!(result.is_error, Some(true));
@@ -600,10 +596,9 @@ requires_approval = true
         // Unknown tools are denied by the policy before the allowlist.
         let result = client
             .peer()
-            .call_tool(CallToolRequestParam {
-                name: "unknown.tool".into(),
-                arguments: Some(serde_json::Map::new()),
-            })
+            .call_tool(
+                CallToolRequestParams::new("unknown.tool").with_arguments(serde_json::Map::new()),
+            )
             .await
             .expect("denial is reported as a tool result");
         assert_eq!(result.is_error, Some(true));
@@ -615,10 +610,9 @@ requires_approval = true
         // (fail-closed).
         let result = client
             .peer()
-            .call_tool(CallToolRequestParam {
-                name: "shell.execute".into(),
-                arguments: Some(serde_json::Map::new()),
-            })
+            .call_tool(
+                CallToolRequestParams::new("shell.execute").with_arguments(serde_json::Map::new()),
+            )
             .await
             .expect("approval requirement is reported as a tool result");
         assert_eq!(result.is_error, Some(true));
@@ -856,10 +850,10 @@ requires_approval = true
         let client = connect(addr).await;
         let result = client
             .peer()
-            .call_tool(CallToolRequestParam {
-                name: "filesystem.read".into(),
-                arguments: Some(serde_json::Map::new()),
-            })
+            .call_tool(
+                CallToolRequestParams::new("filesystem.read")
+                    .with_arguments(serde_json::Map::new()),
+            )
             .await
             .expect("tools/call returns");
 
