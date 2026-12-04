@@ -673,6 +673,10 @@ requires_approval = false
         .expect("write allowlist");
         let config = crate::config::McpGatewayConfig {
             allowlist_path: allowlist.to_string_lossy().into_owned(),
+            // This regression exercises the legacy caller-authored principal
+            // path (the `Forbidden` case below), so opt out explicitly. The
+            // default is fail-closed and covered in config/lib tests.
+            require_server_side_principal: false,
             ..Default::default()
         };
         let policy = crate::testing::shipped_policy_client("joint-status").await;

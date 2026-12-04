@@ -55,18 +55,19 @@ generated:
     設定時／未設定時の往復テストを追加（`lib.rs:40-42`,
     `approval.rs:76-78`）。設定すると全承認ツールが 401 で fail-closed
     になる可用性障害も併発している。
-- [ ] **P0-3** `/v1/execute` と gRPC の principal 自己申告を廃止（R1-AUTH-003）
-  - 2026-11-23 方針判断: P0-10 と同じ理由で既定反転は保留（トークン実値確認不可、起動失敗リスク回避）。
-  - 2026-11-22 並列 Verify（V-122）: 未解決（opt-in 実装済み・既定反転待ち）。require_server_side_principal=true のとき server 管理 mcp_principal で上書き（lib.rs:99-107）するが既定 false（config.rs:87-91）。policy_context の caller 引数遮断（lib.rs:26-47）は別問題で対応済み。既定値反転は本番運用判断（todo.md:2630-2633 で却下記録あり）。
-  - 呼び出し側が `opencode` 等を名乗れり、承認も自分で通せば実質任意操作。
-    `/mcp` と同様にサーバ側固定または認証済み Identity から導出
-    (`http.rs:28-33`, `grpc.rs:19-32`, `lib.rs:62-103`)。
-  - **2026-11-18 実コード確認**: `/mcp` は `http.rs:42-45` → `mcp_server.rs`
-    で `gateway.mcp_principal()` のサーバ側固定値を使用（対応済み）。
-    一方 `/v1/execute`（`http.rs:28-33, 105-113`）と gRPC
-    （`grpc.rs:19-32` + `mcp_gateway.proto:10-14`）はリクエストの
-    `principal` をそのまま使用しており未対応。P0-3 は残る2経路を対象に
-    継続（詳細は [remaining-tasks.md](docs/integration/remaining-tasks.md)）。
+- [x] **P0-3** `/v1/execute` と gRPC の principal 自己申告を廃止（R1-AUTH-003）
+  - 2026-12-04 対応済み: `require_server_side_principal` の既定を `false` から
+    `true` へ反転（config.rs の serde default と `Default` の両方）。
+    `/v1/execute` と gRPC の caller 由来 principal は既定で無視され、
+    server 管理の `mcp_principal` に統一される。旧挙動が必要な配備だけが
+    `require_server_side_principal=false` を明示する opt-out。
+  - 回帰: 既定 true・明示 false・既定 config で caller principal が無視される
+    ことを検証。`cargo test -p jarvis-mcp-gw --lib --locked` 168 passed、
+    `cargo clippy -p jarvis-mcp-gw --all-targets --locked -- -D warnings` 成功。
+  - 残る設計課題: 認証済み Identity からの principal 導出と承認側
+    `approved_by` の紐付け（P0-1 と同じ設計判断）。
+  - 2026-11-22 並列 Verify（V-122）時点の記録: opt-in 実装・既定 false。
+    詳細は [remaining-tasks.md](docs/integration/remaining-tasks.md)。
 - [x] **P0-4** kill switch を承認経路へ貫通（2026-11-17 対応済み: approve/deny が `KillSwitchActivated` を返し HTTP 409 にマップ、回帰テスト追加）（R2-UI-001, R3-RUN-002）
   - `approve` / `deny` が `is_activated()` をチェックせず、発動中も決定が
     通る。ガード追加（409/403）と UI への状態表示・ボタン無効化。

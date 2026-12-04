@@ -84,10 +84,12 @@ pub struct McpGatewayConfig {
     /// checks; the client never chooses the principal.
     #[serde(default = "default_mcp_principal")]
     pub mcp_principal: String,
-    /// Opt-in P0-3 guard: `execute_tool` ignores the caller-supplied wire
-    /// principal and uses `mcp_principal` for every policy, allowlist,
-    /// approval and log decision. Default false keeps the current behavior.
-    #[serde(default)]
+    /// P0-3 guard: `execute_tool` ignores the caller-supplied wire principal
+    /// and uses `mcp_principal` for every policy, allowlist, approval and log
+    /// decision. Default true is fail-closed against principal spoofing on
+    /// `/v1/execute` and gRPC. Set false only for a legacy deployment that
+    /// still depends on the caller-authored principal.
+    #[serde(default = "default_true")]
     pub require_server_side_principal: bool,
     /// Upstream MCP servers registered at startup.
     ///
@@ -215,6 +217,12 @@ fn default_mcp_principal() -> String {
     "opencode".to_string()
 }
 
+/// Security guards that must default to `true` (fail-closed). Kept as a named
+/// helper so serde and `Default` cannot drift apart.
+fn default_true() -> bool {
+    true
+}
+
 /// Normalize a comma-separated egress allowlist into comparable host patterns.
 ///
 /// Both the TOML key and `JARVIS_MCP_GW_EGRESS_ALLOWLIST` supply this value as
@@ -271,7 +279,7 @@ impl Default for McpGatewayConfig {
             approval_api_token: None,
             admin_token: None,
             mcp_principal: default_mcp_principal(),
-            require_server_side_principal: false,
+            require_server_side_principal: true,
             upstreams: Vec::new(),
             // Unset means deny-all in the fetch path, never unrestricted.
             egress_allowlist: String::new(),
@@ -482,11 +490,11 @@ mcp_principal = "opencode"
         assert_eq!(config.policy_http_addr, "http://127.0.0.1:18081");
     }
 
-    /// Pre-P0-3 configs have no guard field; the legacy wire behavior must
-    /// stay intact without any config change.
+    /// Pre-P0-3 configs have no guard field; they must load with the guard
+    /// enabled so a caller cannot author the principal by default.
     #[test]
-    fn server_side_principal_guard_defaults_to_false() {
-        assert!(!McpGatewayConfig::default().require_server_side_principal);
+    fn server_side_principal_guard_defaults_to_true() {
+        assert!(McpGatewayConfig::default().require_server_side_principal);
 
         let toml = r#"
 grpc_addr = "127.0.0.1:50052"
@@ -499,6 +507,24 @@ policy_http_addr = "http://127.0.0.1:8081"
 mcp_principal = "opencode"
 "#;
         let config: McpGatewayConfig = toml::from_str(toml).expect("legacy config parses");
+        assert!(config.require_server_side_principal);
+    }
+
+    /// The legacy opt-out stays available, but only when set explicitly.
+    #[test]
+    fn server_side_principal_guard_can_be_explicitly_disabled() {
+        let toml = r#"
+grpc_addr = "127.0.0.1:50052"
+http_addr = "127.0.0.1:8082"
+allowlist_path = "/etc/jarvis/mcp_allowlist.toml"
+sandbox_type = "none"
+sandbox_config = {}
+policy_grpc_addr = "http://127.0.0.1:50051"
+policy_http_addr = "http://127.0.0.1:8081"
+mcp_principal = "opencode"
+require_server_side_principal = false
+"#;
+        let config: McpGatewayConfig = toml::from_str(toml).expect("explicit opt-out parses");
         assert!(!config.require_server_side_principal);
     }
 

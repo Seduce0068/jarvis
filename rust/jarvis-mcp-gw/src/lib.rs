@@ -96,10 +96,11 @@ impl McpGateway {
         args: serde_json::Value,
         principal: &str,
     ) -> Result<serde_json::Value> {
-        // P0-3 staged rollout: when enabled, the caller-supplied wire
-        // principal (REST/gRPC) cannot influence any decision below. The
-        // configured MCP principal becomes the effective identity. Shadowing
-        // here keeps every later check, approval request and log consistent.
+        // P0-3 fail-closed default: the caller-supplied wire principal
+        // (REST/gRPC) cannot influence any decision. The configured MCP
+        // principal becomes the effective identity. Shadowing here keeps
+        // every later check, approval request and log consistent. A legacy
+        // deployment can opt out explicitly via config.
         let principal = if self.config.require_server_side_principal {
             self.config.mcp_principal.as_str()
         } else {
@@ -592,7 +593,7 @@ timeout_ms = 5000
 requires_approval = false
 "#;
 
-    async fn gateway_with_principal_guard(label: &str, require: bool) -> Arc<McpGateway> {
+    async fn gateway_with_principal_guard(label: &str, require: Option<bool>) -> Arc<McpGateway> {
         let dir = unique_temp_dir(label);
         tokio::fs::create_dir_all(&dir)
             .await
@@ -602,17 +603,17 @@ requires_approval = false
             .await
             .expect("write allowlist");
         let (policy, _engine) = shipped_policy_client_with_engine(label).await;
+        let mut config = McpGatewayConfig {
+            allowlist_path: allowlist.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        if let Some(require) = require {
+            config.require_server_side_principal = require;
+        }
         Arc::new(
-            McpGateway::new(
-                McpGatewayConfig {
-                    allowlist_path: allowlist.to_string_lossy().into_owned(),
-                    require_server_side_principal: require,
-                    ..Default::default()
-                },
-                Arc::new(policy),
-            )
-            .await
-            .expect("gateway starts"),
+            McpGateway::new(config, Arc::new(policy))
+                .await
+                .expect("gateway starts"),
         )
     }
 
@@ -627,7 +628,7 @@ requires_approval = false
 
     #[tokio::test]
     async fn caller_principal_is_honoured_when_guard_is_off() {
-        let gateway = gateway_with_principal_guard("guard-off", false).await;
+        let gateway = gateway_with_principal_guard("guard-off", Some(false)).await;
         register_read_mock(&gateway).await;
 
         let error = gateway
@@ -646,7 +647,7 @@ requires_approval = false
 
     #[tokio::test]
     async fn server_side_principal_guard_overrides_caller_principal() {
-        let gateway = gateway_with_principal_guard("guard-on", true).await;
+        let gateway = gateway_with_principal_guard("guard-on", Some(true)).await;
         register_read_mock(&gateway).await;
 
         // `jarvis` is in the allowlist's principals but is not granted this
@@ -662,11 +663,30 @@ requires_approval = false
         assert_eq!(result["content"][0]["text"], "pong");
     }
 
+    /// A config that omits the guard (the legacy shape) must still get the
+    /// fail-closed default: the caller cannot choose `jarvis` for a tool that
+    /// only grants `opencode`.
+    #[tokio::test]
+    async fn default_config_ignores_caller_principal() {
+        let gateway = gateway_with_principal_guard("guard-default", None).await;
+        register_read_mock(&gateway).await;
+
+        let result = gateway
+            .execute_tool(
+                "filesystem.read",
+                json!({ "path": "/tmp/example" }),
+                "jarvis",
+            )
+            .await
+            .expect("the configured MCP principal is enforced by default");
+        assert_eq!(result["content"][0]["text"], "pong");
+    }
+
     /// `/mcp` must keep attributing calls to the configured principal; the
     /// guard only overrides the wire-level field on execute_tool.
     #[tokio::test]
     async fn mcp_principal_stays_fixed_when_guard_is_enabled() {
-        let gateway = gateway_with_principal_guard("guard-mcp", true).await;
+        let gateway = gateway_with_principal_guard("guard-mcp", Some(true)).await;
         assert_eq!(gateway.mcp_principal(), "opencode");
 
         let app = crate::http::router(gateway);
