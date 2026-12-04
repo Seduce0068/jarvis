@@ -316,7 +316,7 @@ async fn read_json(socket: &mut HomeAssistantSocket) -> Result<Value> {
 }
 
 async fn send_json(socket: &mut HomeAssistantSocket, value: &Value) -> Result<()> {
-    socket.send(Message::Text(value.to_string())).await?;
+    socket.send(Message::Text(value.to_string().into())).await?;
     Ok(())
 }
 
