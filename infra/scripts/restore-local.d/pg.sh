@@ -34,6 +34,8 @@
 # 何も触らず fail-closed にする。
 # 呼び出し側の fail() は exit 1 するため、ロールバックが必要な分岐では
 # 先に rollback_from_backup() を呼び、その後に従来の fail() 語彙で終了する。
+# ロールバック自体が失敗した場合は握り潰さず、終了コード 2 で呼び出し元へ
+# 伝播する（通常の復元失敗 = 1 と区別できるようにする）。
 
 # exit せず固定語彙だけを stderr に出す（値・SQL・DB 名は埋め込まない）。
 # 呼び出し側が元の fail() を呼べるようにするための補助。
@@ -157,6 +159,20 @@ rollback_from_backup() { # backup_db prod_db
   }
   log "PG: 退避DB から本番DB を再作成しました（ロールバック完了）"
   return 0
+}
+
+# 本番DB の復旧を試み、結果を呼び出し元へ返す。
+# 復旧成功時は fail() が exit 1 する。復旧失敗時は固定語彙を stderr に出して
+# 戻り値 2 を返し、呼び出し元が return 2 でプロセスへ伝播させる（握り潰さない）。
+pg_fail_with_rollback() { # backup_db prod_db cause
+  local backup_db="$1" prod_db="$2" cause="$3"
+  if rollback_from_backup "$backup_db" "$prod_db"; then
+    fail "PG: ${cause}（退避DB からロールバック済み）"
+    return 1
+  fi
+  printf '[restore-local] ERROR: PG: %s; 退避DB からの自動ロールバックにも失敗しました（退避DB を確認してください）\n' \
+    "$cause" >&2
+  return 2
 }
 
 restore_pg() {
@@ -302,38 +318,38 @@ restore_pg() {
     }
     psql -v ON_ERROR_STOP=1 -d postgres -tAc "CREATE DATABASE \"$db_name\"" >/dev/null 2>&1 || {
       # 以降は本番DB が消えた状態。退避DB から再作成してから従来の fail 語彙で終了。
-      rollback_from_backup "$backup_db" "$db_name" || true
-      fail "PG: 本番DB '$db_name' の CREATE に失敗しました（退避DB '$backup_db' あり）"
-      return 1
+      pg_fail_with_rollback "$backup_db" "$db_name" \
+        "本番DB '$db_name' の CREATE に失敗しました（退避DB '$backup_db' あり）"
+      return 2
     }
 
     if ! gzip -cd "$dump_file" | psql -v ON_ERROR_STOP=1 -d "$db_name" >/dev/null; then
-      rollback_from_backup "$backup_db" "$db_name" || true
-      fail "PG: 本番DB '$db_name' への復元に失敗しました（退避DB '$backup_db' あり）"
-      return 1
+      pg_fail_with_rollback "$backup_db" "$db_name" \
+        "本番DB '$db_name' への復元に失敗しました（退避DB '$backup_db' あり）"
+      return 2
     fi
 
     table_count="$(psql -v ON_ERROR_STOP=1 -d "$db_name" -tAc "$count_sql" 2>/dev/null)" || {
-      rollback_from_backup "$backup_db" "$db_name" || true
-      fail "PG: 本番DB のテーブル件数取得に失敗しました"
-      return 1
+      pg_fail_with_rollback "$backup_db" "$db_name" \
+        "本番DB のテーブル件数取得に失敗しました"
+      return 2
     }
     case "$table_count" in
       ''|*[!0-9]*)
-        rollback_from_backup "$backup_db" "$db_name" || true
-        fail "PG: 本番DB のテーブル件数が不正です"
-        return 1 ;;
+        pg_fail_with_rollback "$backup_db" "$db_name" \
+          "本番DB のテーブル件数が不正です"
+        return 2 ;;
     esac
     if [ "$table_count" -eq 0 ]; then
-      rollback_from_backup "$backup_db" "$db_name" || true
-      fail "PG: 本番DB のテーブル件数が 0 です"
-      return 1
+      pg_fail_with_rollback "$backup_db" "$db_name" \
+        "本番DB のテーブル件数が 0 です"
+      return 2
     fi
     # sqlx マイグレーションの存在と最新 version を照合（本番は strict）。
     if ! verify_sqlx_migrations "$db_name" strict; then
-      rollback_from_backup "$backup_db" "$db_name" || true
-      fail "PG: 本番DB のマイグレーション検証に失敗しました"
-      return 1
+      pg_fail_with_rollback "$backup_db" "$db_name" \
+        "本番DB のマイグレーション検証に失敗しました"
+      return 2
     fi
     # 復元後も退避DB が残っていることを確認（失われていたら成功にしない）。
     exists="$(psql -v ON_ERROR_STOP=1 -d postgres -tAc \

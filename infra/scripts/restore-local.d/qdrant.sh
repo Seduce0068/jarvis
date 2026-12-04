@@ -14,12 +14,49 @@
 # restore-local.d/configs.sh); qdrant-snapshot.bin is only the legacy 3-column
 # fallback. The none/none descriptor contract is unchanged (P1-6 undecided).
 #
-# POLICY (unified): the existing production collection is not evacuated to a
-# separate backup collection or alias. The design choice between an in-place
-# same-collection restore and a new-collection + alias switch is still open;
-# until it is made, the snapshots/upload API with priority=snapshot overwrites
-# the production collection in place and the previous contents are replaced.
-# The production-apply log line states this explicitly in fixed vocabulary.
+# POLICY: the production collection is evacuated before the in-place restore.
+# A Qdrant-side snapshot of the existing production collection is created (and
+# retained) as the rollback point, then the snapshot payload is uploaded with
+# priority=snapshot. There is no alias switch: the production name may be a
+# real collection (Qdrant has no rename API), so an alias switch would require
+# a destructive delete first. If the overwrite or its verification fails, the
+# evacuation snapshot is restored and a failed rollback is reported explicitly
+# (never swallowed). The production-apply log lines state this in fixed
+# vocabulary and never include snapshot contents or point values.
+
+# Recover the production collection from the evacuation snapshot.
+# Returns 0 on success, 1 on failure. The snapshot name is a Qdrant-generated
+# identifier (not a secret); no payload or point value is involved.
+qdrant_rollback_from_evacuation() { # qdrant_url collection snapshot_name
+  local qdrant_url="$1" collection="$2" snapshot_name="$3"
+  local location="${qdrant_url}/collections/${collection}/snapshots/${snapshot_name}"
+  local code="" rc=0
+  code="$(curl -sS -o /dev/null -w '%{http_code}' -X PUT \
+    -H 'Content-Type: application/json' \
+    -d "{\"location\":\"${location}\",\"priority\":\"snapshot\"}" \
+    "${qdrant_url}/collections/${collection}/snapshots/recover")" || rc=$?
+  if [ "$rc" -ne 0 ] || [[ ! "$code" =~ ^2[0-9][0-9]$ ]]; then
+    return 1
+  fi
+  return 0
+}
+
+# Fail closed after a production overwrite attempt, trying the evacuation
+# rollback first. A rollback failure is surfaced in the message instead of
+# being ignored; the caller still exits non-zero via fail().
+qdrant_fail_after_overwrite() { # qdrant_url collection snapshot_name cause
+  local qdrant_url="$1" collection="$2" snapshot_name="$3" cause="$4"
+  if [ -z "$snapshot_name" ]; then
+    fail "Qdrant: ${cause}; 自動ロールバックは不能（退避スナップショット名が未取得）"
+    return 1
+  fi
+  if qdrant_rollback_from_evacuation "$qdrant_url" "$collection" "$snapshot_name"; then
+    fail "Qdrant: ${cause}; 退避スナップショットから旧コレクションを復旧しました"
+    return 1
+  fi
+  fail "Qdrant: ${cause}; 退避スナップショットからのロールバックにも失敗しました"
+  return 1
+}
 
 restore_qdrant() {
   if [ "$#" -ne 0 ]; then
@@ -54,7 +91,8 @@ restore_qdrant() {
     if [ "$CONFIRM" -eq 1 ]; then
       log "Qdrant: production apply requires APPLY=1 as well as CONFIRM=1; production stays untouched"
     fi
-    log "Qdrant: production target ${qdrant_collection} (same-collection API restore for now; alias/new-collection switch undecided)"
+    log "Qdrant: production target ${qdrant_collection} (evacuation snapshot, then same-collection API restore)"
+    log "Qdrant: would create and retain a production evacuation snapshot before the in-place overwrite"
     log "Qdrant: process stays listening throughout; this fragment performs no service management"
     return 0
   fi
@@ -136,18 +174,48 @@ restore_qdrant() {
 
   # --- Step 3: production apply, only with --confirm -----------------------
   if [ "$CONFIRM" -eq 1 ]; then
-    # POLICY (see header): no evacuation is performed. The old collection is
-    # not copied aside, and no alias is switched; priority=snapshot replaces
-    # its contents in place. Log the real behaviour instead of claiming an
-    # evacuation that never happens (V-68).
-    log "Qdrant: --confirm -> production apply; evacuation not implemented, overwriting same collection in place"
+    # Step 3a: confirm the production collection is reachable before touching
+    # it. This is a metadata probe only (body discarded, never logged).
+    local prod_pre_code="" prod_pre_rc=0
+    prod_pre_code="$(curl -sS -o /dev/null -w '%{http_code}' \
+      "${production_url}")" || prod_pre_rc=$?
+    if [ "$prod_pre_rc" -ne 0 ] || [[ ! "$prod_pre_code" =~ ^2[0-9][0-9]$ ]]; then
+      fail "Qdrant: production collection info request failed (http=${prod_pre_code}, curl_rc=${prod_pre_rc})"
+      return 1
+    fi
+
+    # Step 3b: evacuate the existing collection to a retained Qdrant-side
+    # snapshot before the in-place overwrite. Failure here aborts with the
+    # production collection untouched (no partial overwrite without a
+    # rollback point).
+    local evac_code="" evac_rc=0 evac_payload="" evac_name=""
+    evac_payload="$(curl -sS -w $'\n%{http_code}' -X POST \
+      "${production_url}/snapshots")" || evac_rc=$?
+    evac_code="${evac_payload##*$'\n'}"
+    evac_payload="${evac_payload%$'\n'*}"
+    if [ "$evac_rc" -ne 0 ] || [[ ! "$evac_code" =~ ^2[0-9][0-9]$ ]]; then
+      fail "Qdrant: production evacuation snapshot failed (http=${evac_code}, curl_rc=${evac_rc}); production untouched"
+      return 1
+    fi
+    # SnapshotDescription.name (object form) or the plain-string form used by
+    # older Qdrant versions. Parsing is best-effort: without a name the
+    # overwrite still proceeds only because the snapshot exists server-side,
+    # but automatic rollback is then unavailable and is reported as such.
+    evac_name="$(printf '%s\n' "$evac_payload" | \
+      sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    if [ -z "$evac_name" ]; then
+      evac_name="$(printf '%s\n' "$evac_payload" | \
+        sed -n 's/.*"result"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    fi
+    log "Qdrant: production evacuation snapshot created before overwrite (rollback point retained)"
 
     local prod_code="" prod_rc=0
     prod_code="$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
       -F "snapshot=@${snapshot_file}" \
       "${production_url}/snapshots/upload?priority=snapshot")" || prod_rc=$?
     if [ "$prod_rc" -ne 0 ] || [[ ! "$prod_code" =~ ^2[0-9][0-9]$ ]]; then
-      fail "Qdrant: production snapshot upload failed (http=${prod_code}, curl_rc=${prod_rc})"
+      qdrant_fail_after_overwrite "$qdrant_url" "$qdrant_collection" "$evac_name" \
+        "production snapshot upload failed (http=${prod_code}, curl_rc=${prod_rc})"
       return 1
     fi
 
@@ -157,18 +225,24 @@ restore_qdrant() {
     prod_probe_code="${prod_probe##*$'\n'}"
     prod_probe_body="${prod_probe%$'\n'*}"
     if [ "$prod_probe_rc" -ne 0 ] || [[ ! "$prod_probe_code" =~ ^2[0-9][0-9]$ ]]; then
-      fail "Qdrant: production collection info request failed (http=${prod_probe_code}, curl_rc=${prod_probe_rc})"
+      qdrant_fail_after_overwrite "$qdrant_url" "$qdrant_collection" "$evac_name" \
+        "production collection info request failed (http=${prod_probe_code}, curl_rc=${prod_probe_rc})"
       return 1
     fi
     prod_points="$(printf '%s\n' "$prod_probe_body" | jq -er '.result.points_count' 2>/dev/null)" || {
-      fail "Qdrant: could not read points_count from production collection"
+      qdrant_fail_after_overwrite "$qdrant_url" "$qdrant_collection" "$evac_name" \
+        "could not read points_count from production collection"
       return 1
     }
     case "$prod_points" in
-      ''|*[!0-9]*) fail "Qdrant: unexpected points_count format in production collection"; return 1 ;;
+      ''|*[!0-9]*)
+        qdrant_fail_after_overwrite "$qdrant_url" "$qdrant_collection" "$evac_name" \
+          "unexpected points_count format in production collection"
+        return 1 ;;
     esac
     if [ "$prod_points" -le 0 ]; then
-      fail "Qdrant: production collection has no points after restore"
+      qdrant_fail_after_overwrite "$qdrant_url" "$qdrant_collection" "$evac_name" \
+        "production collection has no points after restore"
       return 1
     fi
     # Fail closed on a partial apply: the production collection must not end
@@ -177,7 +251,8 @@ restore_qdrant() {
     # detects every shortfall while tolerating pre-existing extra points;
     # neither count is logged.
     if [ "$prod_points" -lt "$points_count" ]; then
-      fail "Qdrant: production points_count below isolated verification (partial snapshot)"
+      qdrant_fail_after_overwrite "$qdrant_url" "$qdrant_collection" "$evac_name" \
+        "production points_count below isolated verification (partial snapshot)"
       return 1
     fi
     log "Qdrant: production collection re-verified (points_count ok, value not logged)"
