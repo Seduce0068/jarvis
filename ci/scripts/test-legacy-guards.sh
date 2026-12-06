@@ -2566,7 +2566,7 @@ probe_health_gate() { # body code -> health_check exit status
   # would shadow same-named variables via bash dynamic scoping.
   local stub_body="$1" stub_code="$2"
   (
-    # shellcheck disable=SC2329
+    # shellcheck disable=SC2317,SC2329
     curl() { printf '%s\n%s\n' "$stub_body" "$stub_code"; }
     # shellcheck disable=SC1090,SC2086
     eval "$health_fn"
@@ -2615,9 +2615,9 @@ binary_hash_guard() {
   chmod +x "$tmp/bin" "$tmp/rust/target/release/jarvis-mcp-gw"
   out="$(
     (
-      # shellcheck disable=SC2329
+      # shellcheck disable=SC2317,SC2329
       say() { printf '%s %s\n' "$1" "$2"; }
-      # shellcheck disable=SC2329
+      # shellcheck disable=SC2317,SC2329
       sha256sum() { return 1; }
       danger=0; drift=0
       # shellcheck disable=SC2030
@@ -2674,21 +2674,21 @@ gw_install_probe() { # mode: cp_fail | install_fail | ok
       src="$gw_probe_dir/src"
       ts='probe'
       health_code=000
-      # shellcheck disable=SC2329
+      # shellcheck disable=SC2317,SC2329
       cp() {
         printf 'cp-called\n' >&2
         if [ "$gw_probe_mode" = cp_fail ]; then return 1; fi
         return 0
       }
-      # shellcheck disable=SC2329
+      # shellcheck disable=SC2317,SC2329
       install() {
         printf 'install-called\n' >&2
         if [ "$gw_probe_mode" = install_fail ]; then return 1; fi
         return 0
       }
-      # shellcheck disable=SC2329
+      # shellcheck disable=SC2317,SC2329
       systemctl() { printf 'inactive\n'; return 0; }
-      # shellcheck disable=SC2329
+      # shellcheck disable=SC2317,SC2329
       bash() { return 0; }
       # shellcheck disable=SC1090,SC2086
       eval "$gw_rollback_body"
@@ -2784,7 +2784,7 @@ step3_install_probe() { # fail_target block_text -> output; status = block statu
     unit_mode=0644; allowlist_mode=0644
     repo_unit=/probe/repo_unit; unit=/probe/unit
     repo_allowlist=/probe/repo_allowlist; allowlist=/probe/allowlist
-    # shellcheck disable=SC2329
+    # shellcheck disable=SC2317,SC2329
     install_expected_config() {
       if [ "$3" = "$fail_target" ]; then
         printf 'install-failed\n' >&2
@@ -2793,9 +2793,9 @@ step3_install_probe() { # fail_target block_text -> output; status = block statu
       printf 'install-called\n' >&2
       return 0
     }
-    # shellcheck disable=SC2329
+    # shellcheck disable=SC2317,SC2329
     rollback() { printf 'rollback-called\n' >&2; exit 1; }
-    # shellcheck disable=SC2329
+    # shellcheck disable=SC2317,SC2329
     systemctl() { printf 'systemctl-called\n' >&2; return 0; }
     # shellcheck disable=SC1090,SC2086
     eval "$block"
@@ -2941,7 +2941,7 @@ pending_drift_gate() { # bin_path -> exit code
   local stub_bin="$1"
   (
     deployed_bin="$stub_bin"
-    # shellcheck disable=SC2329
+    # shellcheck disable=SC2317,SC2329
     bash() { return 1; }
     # shellcheck disable=SC1090,SC2086
     eval "$drift_gate"
