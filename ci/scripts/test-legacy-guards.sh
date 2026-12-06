@@ -1569,7 +1569,7 @@ gate_with_rc() { # stub_rc
     # Override `bash` only inside this subshell so the extracted drift call
     # returns the stub code; no real script or service is invoked.
     # Invoked indirectly by the eval below.
-    # shellcheck disable=SC2329
+    # shellcheck disable=SC2317,SC2329
     bash() { return "$stub_rc"; }
     eval "$drift_gate"
   )
@@ -1697,12 +1697,12 @@ perm_probe() { # stub_uid with_sudo test_mode -> PROBE_RC / PROBE_ARGS / PROBE_E
     # shellcheck disable=SC2123,SC2030
     PATH="$perm_probe_dir/empty_bin"
     export PATH
-    # shellcheck disable=SC2329
+    # shellcheck disable=SC2317,SC2329
     id() { printf '%s\n' "$stub_uid"; }
-    # shellcheck disable=SC2329
+    # shellcheck disable=SC2317,SC2329
     install() { printf 'install %s\n' "$*" >> "$capture"; return 0; }
     if [ "$with_sudo" = 1 ]; then
-      # shellcheck disable=SC2329
+      # shellcheck disable=SC2317,SC2329
       sudo() { printf 'sudo %s\n' "$*" >> "$capture"; return 0; }
     else
       unset -f sudo 2>/dev/null || true
