@@ -1908,6 +1908,7 @@ mod tests {
                 let http_subscriber = tracing_subscriber::fmt()
                     .without_time()
                     .with_target(false)
+                    .with_ansi(false)
                     .with_writer(move || http_writer.clone())
                     .finish();
 
@@ -1964,6 +1965,7 @@ mod tests {
                 let grpc_subscriber = tracing_subscriber::fmt()
                     .without_time()
                     .with_target(false)
+                    .with_ansi(false)
                     .with_writer(move || grpc_writer.clone())
                     .finish();
 
