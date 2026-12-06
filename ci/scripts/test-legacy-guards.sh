@@ -1466,7 +1466,7 @@ fi
 # temp tree; only the error CODE is matched and never the fixture's values.
 dup_egress_env="$tmp/i58_dup_egress.env"
 printf '%s\n' \
-  'JARVIS_MCP_GW_BASE_DIR=/opt/jarvis' \
+  "JARVIS_MCP_GW_BASE_DIR=$tmp" \
   'JARVIS_MCP_GW_EGRESS_ALLOWLIST=' \
   'JARVIS_MCP_GW_EGRESS_ALLOWLIST=example.com' \
   > "$dup_egress_env"
@@ -1501,7 +1501,7 @@ i97_invalid_values=(
 i97_bad=0
 for value in "${i97_invalid_values[@]}"; do
   printf '%s\n' \
-    'JARVIS_MCP_GW_BASE_DIR=/opt/jarvis' \
+    "JARVIS_MCP_GW_BASE_DIR=$tmp" \
     "JARVIS_MCP_GW_EGRESS_ALLOWLIST=$value" \
     > "$strict_egress_env"
   out=$(JARVIS_DRIFT_ENV="$strict_egress_env" \
@@ -1524,7 +1524,7 @@ fi
 # 253-char host stay valid; deny-all (empty value) remains valid too.
 max_host="$(python3 -c 'print(".".join(["a" * 63, "a" * 63, "a" * 63, "a" * 61]))')"
 {
-  printf '%s\n' 'JARVIS_MCP_GW_BASE_DIR=/opt/jarvis'
+  printf '%s\n' "JARVIS_MCP_GW_BASE_DIR=$tmp"
   printf '%s\n' "JARVIS_MCP_GW_EGRESS_ALLOWLIST= example.com , *.example.org ,${max_host}"
 } > "$strict_egress_env"
 out=$(JARVIS_DRIFT_ENV="$strict_egress_env" \
@@ -1781,7 +1781,7 @@ cp "$repo/infra/config/pii_patterns.toml" "$owner_tmp/pii_patterns.toml"
 cp "$repo/infra/systemd/jarvis-mcp-gw.service" "$owner_tmp/jarvis-mcp-gw.service"
 # Minimal env that satisfies check_mcp_env (single absolute BASE_DIR, deny-all).
 printf '%s\n' \
-  'JARVIS_MCP_GW_BASE_DIR=/opt/jarvis' \
+  "JARVIS_MCP_GW_BASE_DIR=$tmp" \
   'JARVIS_MCP_GW_EGRESS_ALLOWLIST=' \
   > "$owner_tmp/jarvis-mcp-gw.env"
 # Mock stat echoes fixed metadata by file class. OWNER_TAMPER=1 flips only the
@@ -1861,7 +1861,7 @@ if [ -f "$model_src" ]; then
   cp "$repo/infra/systemd/jarvis-mcp-gw.service" "$model_tmp/jarvis-mcp-gw.service"
   # Minimal env that satisfies check_mcp_env (single absolute BASE_DIR, deny-all).
   printf '%s\n' \
-    'JARVIS_MCP_GW_BASE_DIR=/opt/jarvis' \
+    "JARVIS_MCP_GW_BASE_DIR=$tmp" \
     'JARVIS_MCP_GW_EGRESS_ALLOWLIST=' \
     > "$model_tmp/jarvis-mcp-gw.env"
   # Mock stat echoes fixed metadata by file class. MODEL_MODE_TAMPER=1 flips
@@ -2322,7 +2322,7 @@ cp "$repo/infra/systemd/jarvis-mcp-gw.service" "$jp_repo/infra/systemd/"
 printf 'stub-binary\n' > "$jp_repo/rust/target/release/jarvis-mcp-gw"
 chmod 0755 -- "$jp_repo/rust/target/release/jarvis-mcp-gw"
 printf '%s\n' \
-  'JARVIS_MCP_GW_BASE_DIR=/opt/jarvis' \
+  "JARVIS_MCP_GW_BASE_DIR=$tmp" \
   'JARVIS_MCP_GW_EGRESS_ALLOWLIST=' \
   > "$esc_tmp/jarvis-mcp-gw.env"
 cat > "$esc_tmp/bin/systemctl" <<'STUB'
@@ -3020,7 +3020,7 @@ fi
 # (c) check-deploy-drift.sh --env-only: 有効な env fixture は従来どおり OK。
 valid_drift_env="$tmp/unknown_opt_valid.env"
 printf '%s\n' \
-  'JARVIS_MCP_GW_BASE_DIR=/opt/jarvis' \
+  "JARVIS_MCP_GW_BASE_DIR=$tmp" \
   'JARVIS_MCP_GW_EGRESS_ALLOWLIST=' \
   > "$valid_drift_env"
 out=$(JARVIS_DRIFT_ENV="$valid_drift_env" \
