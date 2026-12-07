@@ -802,6 +802,8 @@ mcp_gw_env_done=1
 # 真に fail-closed にするなら Requires=+After または ExecStartPre の CHECK が必要だが、
 # 今回は記述訂正のみ（選択肢は docs/integration/remaining-tasks.md の MIG 節）。
 # 導入手順は docs/integration/backup-restore-runbook.md の MIG 節を参照。
+# Canonical JARVIS unit list referenced by docs/integration/remaining-tasks.md.
+# shellcheck disable=SC2034
 JARVIS_SERVICE_UNITS=(
   jarvis-migrations.service
   jarvis-policy.service
