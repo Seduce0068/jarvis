@@ -519,7 +519,7 @@ mod tests {
             .with_target(false)
             .with_writer(move || writer.clone())
             .finish();
-        tracing::subscriber::with_default(subscriber, || {
+        crate::test_support::with_default(subscriber, || {
             for error in &errors {
                 tracing::warn!("Home Assistant WebSocket disconnected: {error:#}");
             }

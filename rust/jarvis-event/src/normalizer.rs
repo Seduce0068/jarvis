@@ -612,7 +612,7 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
 
-        tracing::subscriber::with_default(subscriber, || {
+        crate::test_support::with_default(subscriber, || {
             tracing::info!(marker = SUBSCRIBER_PROBE, "subscriber sanity check");
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -760,7 +760,7 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
 
-        tracing::subscriber::with_default(subscriber, || {
+        crate::test_support::with_default(subscriber, || {
             let (tx, _rx) = mpsc::channel::<UnifiedEvent>(1);
             try_emit_event(&tx, test_event(21, "first"));
 
@@ -835,7 +835,7 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
 
-        tracing::subscriber::with_default(subscriber, || {
+        crate::test_support::with_default(subscriber, || {
             let detail = format!("{CHAIN_PROBE} at /etc/jarvis/{CHAIN_PROBE}.toml");
             let inner = anyhow::anyhow!(detail);
             let err = anyhow::Error::from(crate::error::EventError::Config(inner))

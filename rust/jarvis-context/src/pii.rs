@@ -364,7 +364,7 @@ mod tests {
             .enable_all()
             .build()
             .expect("current-thread runtime");
-        let output = tracing::subscriber::with_default(subscriber, || runtime.block_on(future));
+        let output = crate::test_support::with_default(subscriber, || runtime.block_on(future));
         let captured = buffer.lock().expect("log buffer lock").clone();
         let logs = String::from_utf8(captured).expect("captured logs are UTF-8");
         (output, logs)
