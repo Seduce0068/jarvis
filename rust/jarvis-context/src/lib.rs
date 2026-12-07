@@ -8,6 +8,9 @@ pub mod grpc;
 pub mod http;
 pub mod pii;
 
+#[cfg(test)]
+mod test_support;
+
 use anyhow::Result;
 use qdrant_client::Qdrant;
 use std::sync::Arc;

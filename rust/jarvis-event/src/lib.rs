@@ -10,6 +10,9 @@ pub mod opencode;
 pub mod ports;
 pub mod sources;
 
+#[cfg(test)]
+mod test_support;
+
 use anyhow::Result;
 use ports::{DefaultContextProvider, DefaultPolicyGate};
 use std::sync::Arc;
