@@ -1063,7 +1063,7 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
 
-        let status = tracing::subscriber::with_default(subscriber, || {
+        let status = crate::test_support::with_default(subscriber, || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -1104,7 +1104,7 @@ mod tests {
             .finish();
 
         let status =
-            tracing::subscriber::with_default(subscriber, || reject_invalid_input("event_id"));
+            crate::test_support::with_default(subscriber, || reject_invalid_input("event_id"));
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
         let captured = buffer.0.lock().expect("log buffer mutex").clone();
@@ -1139,7 +1139,7 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
 
-        let outcome = tracing::subscriber::with_default(subscriber, || {
+        let outcome = crate::test_support::with_default(subscriber, || {
             let detail = [
                 HTTP_LOG_PROBE_URL,
                 HTTP_LOG_PROBE_SQL,
@@ -1429,7 +1429,7 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
 
-        tracing::subscriber::with_default(subscriber, || {
+        crate::test_support::with_default(subscriber, || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -1492,7 +1492,7 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
 
-        tracing::subscriber::with_default(subscriber, || {
+        crate::test_support::with_default(subscriber, || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -1670,7 +1670,7 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
 
-        tracing::subscriber::with_default(subscriber, || {
+        crate::test_support::with_default(subscriber, || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -1912,7 +1912,7 @@ mod tests {
                     .with_writer(move || http_writer.clone())
                     .finish();
 
-                tracing::subscriber::with_default(http_subscriber, || {
+                crate::test_support::with_default(http_subscriber, || {
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
@@ -1969,7 +1969,7 @@ mod tests {
                     .with_writer(move || grpc_writer.clone())
                     .finish();
 
-                tracing::subscriber::with_default(grpc_subscriber, || {
+                crate::test_support::with_default(grpc_subscriber, || {
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()

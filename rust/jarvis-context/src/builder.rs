@@ -4217,7 +4217,7 @@ mod log_safety_tests {
             .enable_all()
             .build()
             .expect("current-thread runtime");
-        tracing::subscriber::with_default(subscriber, || runtime.block_on(future));
+        crate::test_support::with_default(subscriber, || runtime.block_on(future));
         let captured = buffer.lock().expect("log buffer lock").clone();
         String::from_utf8(captured).expect("captured logs are UTF-8")
     }
