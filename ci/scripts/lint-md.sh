@@ -67,6 +67,7 @@ fi
 if [ "$all" -eq 1 ] && [ "$staged" -eq 1 ]; then
   die "usage: --all and --staged are mutually exclusive"
 fi
+ALL_MODE="$all"; export ALL_MODE
 
 # The base is only used by the working/diff mode. Validate it before any diff
 # so an invalid (e.g. not-yet-fetched) ref fails closed instead of turning the
@@ -177,7 +178,11 @@ done
 # (MD013/MD060 throughout). Until that baseline is resolved, any edit to them
 # would block the gate. Exclude only these basenames; all other Markdown is
 # still checked. Override with MD_LINT_EXCLUDE="" for a full check.
-IFS=':' read -r -a excludes <<< "${MD_LINT_EXCLUDE:-todo.md:unknown-tasks-survey.md:local-operations-runbook.md:backup-restore-runbook.md}"
+if [ "${ALL_MODE:-0}" = "1" ] && [ -z "${MD_LINT_EXCLUDE+x}" ]; then
+  excludes=()
+else
+  IFS=':' read -r -a excludes <<< "${MD_LINT_EXCLUDE:-todo.md:unknown-tasks-survey.md:local-operations-runbook.md:backup-restore-runbook.md}"
+fi
 if [ "${#excludes[@]}" -gt 0 ]; then
   kept=()
   for f in "${files[@]}"; do
