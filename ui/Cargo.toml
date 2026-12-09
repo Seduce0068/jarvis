@@ -26,9 +26,9 @@ description = "JARVIS desktop console (GPUI): human approval queue for policy-ga
 jarvis-core = { path = "../rust/jarvis-core" }
 # GPUI is not published under its own name on crates.io; `gpui-pre` is the
 # maintained snapshot (`zed@d2a4fb6`) published by the Zed authors.
-gpui = { package = "gpui-pre", version = "0.3.12" }
+gpui = { package = "gpui-pre", version = "=0.3.12" }
 # Platform entry point (`application()`), published alongside the snapshot.
-gpui_platform = { package = "gpui-pre-platform", version = "0.3.12" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12" }
 
 # Blocking HTTP client: GPUI drives its own executor, not Tokio, so reqwest's
 # reactor is unavailable here. Requests run on GPUI's background thread pool.
