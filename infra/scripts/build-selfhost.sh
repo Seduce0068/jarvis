@@ -852,7 +852,8 @@ for unit in \
     -e "s|/home/jarvis|/home/${JARVIS_USER}|g"
     -e "/^EnvironmentFile=-\/etc\/jarvis\/op.env/d"
     -e "/^Environment=PASSWORD_FILE=/d"
-    -e "s/^ProtectHome=yes$/ProtectHome=read-only/"
+    # Issue #9: ProtectHome=yes を一律 read-only へ緩和しない。
+    # ホーム参照が必要な jarvis-mcp-gw.service は unit テンプレート側で設定済み。
     -e "s|^ExecStart=/usr/bin/op run --env-file=/etc/jarvis/otel.env -- |ExecStart=|"
   )
   # I95-B: use the shared owner/mode policy instead of `sudo tee` (whose owner

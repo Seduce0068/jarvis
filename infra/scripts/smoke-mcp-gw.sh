@@ -27,44 +27,53 @@ trap 'if [ -n "$pid" ]; then kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; f
 bin="$(realpath "$bin")"
 mkdir -p "$tmp/config"
 
-if [ "$mode" = "approval" ]; then
-  # web.fetch のみ requires_approval = true にしたコピー
-  python3 - "$repo/infra/config/mcp_allowlist.toml" "$tmp/config/mcp_allowlist.toml" <<'PY'
+# Issue #9: patch only `requires_approval` inside the `[[tools]]` block whose
+# `name = "web.fetch"`, independent of `timeout_ms` or sibling keys, and fail
+# closed on Python errors under `set -uo pipefail`.
+target_approval="true"
+if [ "$mode" = "active" ]; then
+  target_approval="false"
+fi
+if ! python3 - "$repo/infra/config/mcp_allowlist.toml" "$tmp/config/mcp_allowlist.toml" "$target_approval" <<'PY'
+import re
 import sys
-text = open(sys.argv[1]).read()
-old = '''name = "web.fetch"
-description = "Fetch web page content"
-allowed_principals = ["jarvis", "opencode"]
-max_args_size = 5242880
-timeout_ms = 30000
-requires_approval = false'''
-if old in text:
-    new = old.replace('requires_approval = false', 'requires_approval = true')
-    open(sys.argv[2], 'w').write(text.replace(old, new, 1))
-elif old.replace('requires_approval = false', 'requires_approval = true') in text:
-    open(sys.argv[2], 'w').write(text)  # 既に承認必須
-else:
-    raise SystemExit('web.fetch entry not found')
+
+src, dst, target = sys.argv[1], sys.argv[2], sys.argv[3]
+lines = open(src, encoding="utf-8").readlines()
+
+# Split into [[tools]] blocks while preserving all formatting and comments.
+header_re = re.compile(r"^\s*\[\[tools\]\]\s*(?:#.*)?$")
+name_re = re.compile(r'^\s*name\s*=\s*"web\.fetch"\s*(?:#.*)?$')
+req_re = re.compile(r"^(\s*requires_approval\s*=\s*)(true|false)(\s*(?:#.*)?)$")
+
+starts = [i for i, ln in enumerate(lines) if header_re.match(ln)]
+starts.append(len(lines))
+
+matched_blocks = 0
+for idx in range(len(starts) - 1):
+    s, e = starts[idx], starts[idx + 1]
+    if any(name_re.match(ln) for ln in lines[s:e]):
+        matched_blocks += 1
+        replaced = False
+        for j in range(s, e):
+            m = req_re.match(lines[j])
+            if m:
+                eol = "\n" if lines[j].endswith("\n") else ""
+                body = m.group(3).rstrip("\r\n")
+                lines[j] = f"{m.group(1)}{target}{body}{eol}"
+                replaced = True
+                break
+        if not replaced:
+            raise SystemExit("web.fetch requires_approval key not found")
+
+if matched_blocks != 1:
+    raise SystemExit(f"web.fetch entry count expected 1, got {matched_blocks}")
+
+open(dst, "w", encoding="utf-8").writelines(lines)
 PY
-else
-  cp "$repo/infra/config/mcp_allowlist.toml" "$tmp/config/mcp_allowlist.toml"
-  # active モード: web.fetch だけ承認不要へ戻して実取得を検証する
-  python3 - "$tmp/config/mcp_allowlist.toml" <<'PY'
-import sys
-path = sys.argv[1]
-text = open(path).read()
-old = '''name = "web.fetch"
-description = "Fetch web page content"
-allowed_principals = ["jarvis", "opencode"]
-max_args_size = 5242880
-timeout_ms = 30000
-requires_approval = true'''
-new = old.replace('requires_approval = true', 'requires_approval = false')
-if old in text:
-    open(path, 'w').write(text.replace(old, new, 1))
-else:
-    raise SystemExit('web.fetch entry not found')
-PY
+then
+  echo "FAIL: failed to render temporary mcp_allowlist.toml for mode=$mode" >&2
+  exit 1
 fi
 
 cat > "$tmp/config/mcp_gateway.toml" <<TOML
