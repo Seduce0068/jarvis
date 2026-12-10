@@ -314,8 +314,13 @@ if [ -n "$retain_days" ]; then
       epoch="$(date -u -d "$created" +%s 2>/dev/null || echo 0)"
     else
       base="$(basename "$old")"
-      stamp="${base##*-}"
-      epoch="$(date -d "${stamp:0:8} ${stamp:9:2}:${stamp:11:2}:${stamp:13:2}" +%s 2>/dev/null || echo 0)"
+      if [[ "$base" =~ ([0-9]{8})-([0-9]{6})$ ]]; then
+        d_part="${BASH_REMATCH[1]}"
+        t_part="${BASH_REMATCH[2]}"
+        epoch="$(date -d "${d_part} ${t_part:0:2}:${t_part:2:2}:${t_part:4:2}" +%s 2>/dev/null || echo 0)"
+      else
+        epoch=0
+      fi
     fi
     if [ "$epoch" -gt 0 ] && [ "$epoch" -lt "$cutoff_ts" ]; then
       echo "PRUNE: $old (created epoch=$epoch)"

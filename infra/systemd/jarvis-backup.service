@@ -10,7 +10,7 @@ Type=oneshot
 User=postgres
 Group=postgres
 # Script is installed to /opt/jarvis/scripts/backup-local.sh by the deploy step.
-ExecStart=/usr/bin/bash /opt/jarvis/scripts/backup-local.sh --backup-dir /var/lib/postgresql/jarvis-backups --apply
+ExecStart=/usr/bin/bash /opt/jarvis/scripts/backup-local.sh --backup-dir /var/lib/postgresql/jarvis-backups --retain-days 14 --apply
 
 # Round 19 B4 / I73-C (b): the integrity check used to run only at timer
 # installation, so a nightly set carrying COMPLETE but missing a mandatory
