@@ -1609,7 +1609,7 @@ pub(crate) mod memory {
         // change go completely unnoticed at startup.
         //
         // `check_connection()` is what makes a failed probe fail closed. In
-        // qdrant-client 1.19.0 a compatibility probe that cannot reach the
+        // qdrant-client 1.20.0 a compatibility probe that cannot reach the
         // server (or cannot obtain its version) is otherwise only `println!`ed,
         // so the service would still start. With this flag `build()` returns
         // `Err`, which is mapped below through `discard_qdrant_error` to a
@@ -1619,9 +1619,9 @@ pub(crate) mod memory {
         //
         // CI note (out-of-scope test, intentionally unchanged): the Docker
         // integration test in `tests/integration.rs` starts
-        // `qdrant/qdrant:v1.12.4` while Cargo.lock pins qdrant-client 1.19.0.
-        // That pair trips the client's minor-version mismatch warning (1.19 vs
-        // 1.12). qdrant-client 1.19.0 only prints on a version mismatch, so the
+        // `qdrant/qdrant:v1.12.4` while Cargo.lock pins qdrant-client 1.20.0.
+        // That pair trips the client's minor-version mismatch warning (1.20 vs
+        // 1.12). qdrant-client 1.20.0 only prints on a version mismatch, so the
         // ignored test still runs; only a connection failure is an error. If a
         // future client turns that warning into a hard error, the test image
         // must be bumped in a separate change.
