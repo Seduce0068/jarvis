@@ -3134,5 +3134,29 @@ else
   fail=$((fail+1))
 fi
 
+# Issue #9: smoke-mcp-gw.sh and deploy-mcp-gw-safe.sh must patch web.fetch
+# without hardcoding timeout_ms = 30000 and must check python3 exit status.
+deploy_safe_src="$repo/infra/scripts/deploy-mcp-gw-safe.sh"
+if ! grep -Fq 'timeout_ms = 30000' "$smoke_src" \
+   && ! grep -Fq 'timeout_ms = 30000' "$deploy_safe_src" \
+   && grep -Fq 'if ! python3 - "$repo/infra/config/mcp_allowlist.toml"' "$smoke_src" \
+   && grep -Fq 'if ! python3 - "$allowlist" "$repo_allowlist"' "$deploy_safe_src"; then
+  echo "  PASS: smoke/deploy patch web.fetch without hardcoded timeout_ms and fail closed"
+  ok=$((ok+1))
+else
+  echo "  FAIL: smoke/deploy still hardcode timeout_ms = 30000 or ignore python3 exit status"
+  fail=$((fail+1))
+fi
+
+# Issue #9: build-selfhost.sh must not globally downgrade ProtectHome=yes.
+build_selfhost_src="$repo/infra/scripts/build-selfhost.sh"
+if ! grep -Fq 's/^ProtectHome=yes$/ProtectHome=read-only/' "$build_selfhost_src"; then
+  echo "  PASS: build-selfhost.sh preserves ProtectHome=yes on hardened units"
+  ok=$((ok+1))
+else
+  echo "  FAIL: build-selfhost.sh still downgrades ProtectHome=yes to read-only"
+  fail=$((fail+1))
+fi
+
 echo "result: ok=$ok fail=$fail"
 [ "$fail" -eq 0 ]

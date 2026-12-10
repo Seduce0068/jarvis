@@ -356,21 +356,46 @@ if ! webfetch_approval_ok "$allowlist"; then
       # repo 側 allowlist もここで .bak-step2-$ts へ退避（ロールバック時に復元するため）
       # 退避に失敗したら新規配置へ進まない（|| true を外して中止）
       cp -a "$repo_allowlist" "$repo_allowlist.bak-step2-$ts" || die "退避コピー失敗: $repo_allowlist.bak-step2-$ts"
-      python3 - "$allowlist" "$repo_allowlist" <<'PY'
+      if ! python3 - "$allowlist" "$repo_allowlist" <<'PY'
+import re
 import sys
+
+header_re = re.compile(r"^\s*\[\[tools\]\]\s*(?:#.*)?$")
+name_re = re.compile(r'^\s*name\s*=\s*"web\.fetch"\s*(?:#.*)?$')
+req_re = re.compile(r"^(\s*requires_approval\s*=\s*)(true|false)(\s*(?:#.*)?)$")
+
 for path in sys.argv[1:]:
-    text = open(path).read()
-    old = '''name = "web.fetch"
-description = "Fetch web page content"
-allowed_principals = ["jarvis", "opencode"]
-max_args_size = 5242880
-timeout_ms = 30000
-requires_approval = false'''
-    new = old.replace('requires_approval = false', 'requires_approval = true')
-    if old in text:
-        open(path, 'w').write(text.replace(old, new, 1))
-        print('  patched:', path)
+    lines = open(path, encoding="utf-8").readlines()
+    starts = [i for i, ln in enumerate(lines) if header_re.match(ln)]
+    starts.append(len(lines))
+    matched_blocks = 0
+    changed = False
+    for idx in range(len(starts) - 1):
+        s, e = starts[idx], starts[idx + 1]
+        if any(name_re.match(ln) for ln in lines[s:e]):
+            matched_blocks += 1
+            found_key = False
+            for j in range(s, e):
+                m = req_re.match(lines[j])
+                if m:
+                    found_key = True
+                    if m.group(2) != "true":
+                        eol = "\n" if lines[j].endswith("\n") else ""
+                        body = m.group(3).rstrip("\r\n")
+                        lines[j] = f"{m.group(1)}true{body}{eol}"
+                        changed = True
+                    break
+            if not found_key:
+                raise SystemExit(f"web.fetch requires_approval key not found in {path}")
+    if matched_blocks != 1:
+        raise SystemExit(f"web.fetch entry count expected 1 in {path}, got {matched_blocks}")
+    if changed:
+        open(path, "w", encoding="utf-8").writelines(lines)
+        print("  patched:", path)
 PY
+      then
+        die "web.fetch 承認必須化パッチに失敗しました"
+      fi
       # 実際に書き換わった場合のみロールバック対象にする（step2 は /etc と repo の両方をパッチ）
       if [ -f "$allowlist.bak-step2-$ts" ] && ! cmp -s "$allowlist" "$allowlist.bak-step2-$ts"; then
         allowlist_step2_changed=1
