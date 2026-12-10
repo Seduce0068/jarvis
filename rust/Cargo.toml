@@ -30,8 +30,8 @@ undocumented_unsafe_blocks = "deny"
 jarvis-core = { path = "jarvis-core" }
 
 # Async runtime
-tokio = { version = "1.40", features = ["full", "tracing"] }
-async-trait = "0.1.79"
+tokio = { version = "1.54", features = ["full", "tracing"] }
+async-trait = "0.1.92"
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -83,8 +83,8 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 futures-util = "0.3"
 
 # Policy / Auth
-cedar-policy = "4.13"
-casbin = "2.0"
+cedar-policy = "4.15"
+casbin = "2.20"
 
 # MCP - rmcp 3.x (audit: RUSTSEC-2026-0189 / -0462 fixed in >= 3.9.0)
 rmcp = { version = "3", features = [
@@ -122,7 +122,7 @@ chrono = { version = "0.4", features = ["serde"] }
 
 # UUID
 # v7 (時刻順序 UUID) は参照0のため削除。順序付き ID が必要になったら再追加。v4 は本番/テストで使用中。
-uuid = { version = "1.8", features = ["serde", "v4"] }
+uuid = { version = "1.29", features = ["serde", "v4"] }
 
 # CLI
 

@@ -1466,7 +1466,7 @@ fi
 # temp tree; only the error CODE is matched and never the fixture's values.
 dup_egress_env="$tmp/i58_dup_egress.env"
 printf '%s\n' \
-  'JARVIS_MCP_GW_BASE_DIR=/opt/jarvis' \
+  "JARVIS_MCP_GW_BASE_DIR=$tmp" \
   'JARVIS_MCP_GW_EGRESS_ALLOWLIST=' \
   'JARVIS_MCP_GW_EGRESS_ALLOWLIST=example.com' \
   > "$dup_egress_env"
@@ -1501,7 +1501,7 @@ i97_invalid_values=(
 i97_bad=0
 for value in "${i97_invalid_values[@]}"; do
   printf '%s\n' \
-    'JARVIS_MCP_GW_BASE_DIR=/opt/jarvis' \
+    "JARVIS_MCP_GW_BASE_DIR=$tmp" \
     "JARVIS_MCP_GW_EGRESS_ALLOWLIST=$value" \
     > "$strict_egress_env"
   out=$(JARVIS_DRIFT_ENV="$strict_egress_env" \
@@ -1524,7 +1524,7 @@ fi
 # 253-char host stay valid; deny-all (empty value) remains valid too.
 max_host="$(python3 -c 'print(".".join(["a" * 63, "a" * 63, "a" * 63, "a" * 61]))')"
 {
-  printf '%s\n' 'JARVIS_MCP_GW_BASE_DIR=/opt/jarvis'
+  printf '%s\n' "JARVIS_MCP_GW_BASE_DIR=$tmp"
   printf '%s\n' "JARVIS_MCP_GW_EGRESS_ALLOWLIST= example.com , *.example.org ,${max_host}"
 } > "$strict_egress_env"
 out=$(JARVIS_DRIFT_ENV="$strict_egress_env" \
@@ -1569,7 +1569,7 @@ gate_with_rc() { # stub_rc
     # Override `bash` only inside this subshell so the extracted drift call
     # returns the stub code; no real script or service is invoked.
     # Invoked indirectly by the eval below.
-    # shellcheck disable=SC2329
+    # shellcheck disable=SC2317,SC2329
     bash() { return "$stub_rc"; }
     eval "$drift_gate"
   )
@@ -1697,12 +1697,12 @@ perm_probe() { # stub_uid with_sudo test_mode -> PROBE_RC / PROBE_ARGS / PROBE_E
     # shellcheck disable=SC2123,SC2030
     PATH="$perm_probe_dir/empty_bin"
     export PATH
-    # shellcheck disable=SC2329
+    # shellcheck disable=SC2317,SC2329
     id() { printf '%s\n' "$stub_uid"; }
-    # shellcheck disable=SC2329
+    # shellcheck disable=SC2317,SC2329
     install() { printf 'install %s\n' "$*" >> "$capture"; return 0; }
     if [ "$with_sudo" = 1 ]; then
-      # shellcheck disable=SC2329
+      # shellcheck disable=SC2317,SC2329
       sudo() { printf 'sudo %s\n' "$*" >> "$capture"; return 0; }
     else
       unset -f sudo 2>/dev/null || true
@@ -1781,7 +1781,7 @@ cp "$repo/infra/config/pii_patterns.toml" "$owner_tmp/pii_patterns.toml"
 cp "$repo/infra/systemd/jarvis-mcp-gw.service" "$owner_tmp/jarvis-mcp-gw.service"
 # Minimal env that satisfies check_mcp_env (single absolute BASE_DIR, deny-all).
 printf '%s\n' \
-  'JARVIS_MCP_GW_BASE_DIR=/opt/jarvis' \
+  "JARVIS_MCP_GW_BASE_DIR=$tmp" \
   'JARVIS_MCP_GW_EGRESS_ALLOWLIST=' \
   > "$owner_tmp/jarvis-mcp-gw.env"
 # Mock stat echoes fixed metadata by file class. OWNER_TAMPER=1 flips only the
@@ -1861,7 +1861,7 @@ if [ -f "$model_src" ]; then
   cp "$repo/infra/systemd/jarvis-mcp-gw.service" "$model_tmp/jarvis-mcp-gw.service"
   # Minimal env that satisfies check_mcp_env (single absolute BASE_DIR, deny-all).
   printf '%s\n' \
-    'JARVIS_MCP_GW_BASE_DIR=/opt/jarvis' \
+    "JARVIS_MCP_GW_BASE_DIR=$tmp" \
     'JARVIS_MCP_GW_EGRESS_ALLOWLIST=' \
     > "$model_tmp/jarvis-mcp-gw.env"
   # Mock stat echoes fixed metadata by file class. MODEL_MODE_TAMPER=1 flips
@@ -2322,7 +2322,7 @@ cp "$repo/infra/systemd/jarvis-mcp-gw.service" "$jp_repo/infra/systemd/"
 printf 'stub-binary\n' > "$jp_repo/rust/target/release/jarvis-mcp-gw"
 chmod 0755 -- "$jp_repo/rust/target/release/jarvis-mcp-gw"
 printf '%s\n' \
-  'JARVIS_MCP_GW_BASE_DIR=/opt/jarvis' \
+  "JARVIS_MCP_GW_BASE_DIR=$tmp" \
   'JARVIS_MCP_GW_EGRESS_ALLOWLIST=' \
   > "$esc_tmp/jarvis-mcp-gw.env"
 cat > "$esc_tmp/bin/systemctl" <<'STUB'
@@ -2566,7 +2566,7 @@ probe_health_gate() { # body code -> health_check exit status
   # would shadow same-named variables via bash dynamic scoping.
   local stub_body="$1" stub_code="$2"
   (
-    # shellcheck disable=SC2329
+    # shellcheck disable=SC2317,SC2329
     curl() { printf '%s\n%s\n' "$stub_body" "$stub_code"; }
     # shellcheck disable=SC1090,SC2086
     eval "$health_fn"
@@ -2615,9 +2615,9 @@ binary_hash_guard() {
   chmod +x "$tmp/bin" "$tmp/rust/target/release/jarvis-mcp-gw"
   out="$(
     (
-      # shellcheck disable=SC2329
+      # shellcheck disable=SC2317,SC2329
       say() { printf '%s %s\n' "$1" "$2"; }
-      # shellcheck disable=SC2329
+      # shellcheck disable=SC2317,SC2329
       sha256sum() { return 1; }
       danger=0; drift=0
       # shellcheck disable=SC2030
@@ -2674,21 +2674,21 @@ gw_install_probe() { # mode: cp_fail | install_fail | ok
       src="$gw_probe_dir/src"
       ts='probe'
       health_code=000
-      # shellcheck disable=SC2329
+      # shellcheck disable=SC2317,SC2329
       cp() {
         printf 'cp-called\n' >&2
         if [ "$gw_probe_mode" = cp_fail ]; then return 1; fi
         return 0
       }
-      # shellcheck disable=SC2329
+      # shellcheck disable=SC2317,SC2329
       install() {
         printf 'install-called\n' >&2
         if [ "$gw_probe_mode" = install_fail ]; then return 1; fi
         return 0
       }
-      # shellcheck disable=SC2329
+      # shellcheck disable=SC2317,SC2329
       systemctl() { printf 'inactive\n'; return 0; }
-      # shellcheck disable=SC2329
+      # shellcheck disable=SC2317,SC2329
       bash() { return 0; }
       # shellcheck disable=SC1090,SC2086
       eval "$gw_rollback_body"
@@ -2784,7 +2784,7 @@ step3_install_probe() { # fail_target block_text -> output; status = block statu
     unit_mode=0644; allowlist_mode=0644
     repo_unit=/probe/repo_unit; unit=/probe/unit
     repo_allowlist=/probe/repo_allowlist; allowlist=/probe/allowlist
-    # shellcheck disable=SC2329
+    # shellcheck disable=SC2317,SC2329
     install_expected_config() {
       if [ "$3" = "$fail_target" ]; then
         printf 'install-failed\n' >&2
@@ -2793,9 +2793,9 @@ step3_install_probe() { # fail_target block_text -> output; status = block statu
       printf 'install-called\n' >&2
       return 0
     }
-    # shellcheck disable=SC2329
+    # shellcheck disable=SC2317,SC2329
     rollback() { printf 'rollback-called\n' >&2; exit 1; }
-    # shellcheck disable=SC2329
+    # shellcheck disable=SC2317,SC2329
     systemctl() { printf 'systemctl-called\n' >&2; return 0; }
     # shellcheck disable=SC1090,SC2086
     eval "$block"
@@ -2941,7 +2941,7 @@ pending_drift_gate() { # bin_path -> exit code
   local stub_bin="$1"
   (
     deployed_bin="$stub_bin"
-    # shellcheck disable=SC2329
+    # shellcheck disable=SC2317,SC2329
     bash() { return 1; }
     # shellcheck disable=SC1090,SC2086
     eval "$drift_gate"
@@ -3020,7 +3020,7 @@ fi
 # (c) check-deploy-drift.sh --env-only: 有効な env fixture は従来どおり OK。
 valid_drift_env="$tmp/unknown_opt_valid.env"
 printf '%s\n' \
-  'JARVIS_MCP_GW_BASE_DIR=/opt/jarvis' \
+  "JARVIS_MCP_GW_BASE_DIR=$tmp" \
   'JARVIS_MCP_GW_EGRESS_ALLOWLIST=' \
   > "$valid_drift_env"
 out=$(JARVIS_DRIFT_ENV="$valid_drift_env" \
