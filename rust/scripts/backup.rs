@@ -4,7 +4,7 @@
 /// chrono = { version = "=0.4.45", features = ["serde"] }
 /// clap = { version = "4.5", features = ["derive"] }
 /// reqwest = { version = "=0.12.28", features = ["json", "blocking", "rustls-tls"] }
-/// serde = { version = "=1.0.229", features = ["derive"] }
+/// serde = { version = "=1.0.230", features = ["derive"] }
 /// serde_json = "=1.0.151"
 /// tokio = { version = "=1.53.2", features = ["full"] }
 /// tracing = "=0.1.44"
