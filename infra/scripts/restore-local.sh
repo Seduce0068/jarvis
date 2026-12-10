@@ -349,6 +349,9 @@ verify_restore_input() {
     return 0
   fi
   log "FAIL: cannot resolve $label restore input from manifest (rc=$rc; required=$required; unknown/ambiguous/missing/absent)"
+  if [ "$label" = "git" ] && [ "$rc" -eq 2 ]; then
+    log "HINT: systemd timer backups (ProtectHome=yes) omit git-jarvis-head.tar.gz; pass --skip-git to restore without git"
+  fi
   DESCRIPTOR_FAILURES=$((DESCRIPTOR_FAILURES + 1))
   return 0
 }
@@ -902,18 +905,15 @@ git=$([ "$SKIP_GIT" -eq 0 ] && echo restore || echo skip)"
     fail "timer still active after stop; aborting before dispatch"
   fi
 
-  # I81-A (b): bash does not set FD_CLOEXEC on dynamic ({VAR}) fds, so a
-  # long-lived module child (psql/curl) would inherit the flock fd and keep the
-  # lock held after this process exits -> later runs get LOCK_HELD. Close it
-  # before any module code runs; the PID/timestamp written above is the stale
-  # lock diagnostic clue. Timer exclusion is unaffected: stop_services() +
-  # verify_stopped_services() above handle it, not this fd.
-  if [ -n "${LOCK_FD:-}" ]; then
-    exec {LOCK_FD}>&-
-    LOCK_FD=""
+  # Issue #10 / I81-A (b): keep the flock held by this parent process throughout
+  # dispatch_restore() so concurrent restore invocations are still rejected with
+  # LOCK_HELD, while closing LOCK_FD only for dispatch_restore() and its children
+  # (psql/curl) so no child can inherit the lock fd after this process exits.
+  if [ -n "${LOCK_FD:-}" ] && [[ "$LOCK_FD" =~ ^[0-9]+$ ]]; then
+    eval "dispatch_restore ${LOCK_FD}>&-"
+  else
+    dispatch_restore
   fi
-
-  dispatch_restore
   log "restore sequence finished"
 }
 

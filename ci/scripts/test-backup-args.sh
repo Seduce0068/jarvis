@@ -161,5 +161,28 @@ else
   printf 'FAIL: TC-QDRANT-timeout-and-retry\n'; fail=$((fail+1))
 fi
 
+# Issue #10: fallback retention date parsing must extract both YYYYMMDD and
+# HHMMSS from `<host>-<YYYYMMDD>-<HHMMSS>` (not just `${base##*-}`), and
+# jarvis-backup.service must configure --retain-days.
+fallback_date_ok=1
+base_sample="kubuntu-20261101-031500"
+if [[ "$base_sample" =~ ([0-9]{8})-([0-9]{6})$ ]]; then
+  d_p="${BASH_REMATCH[1]}"
+  t_p="${BASH_REMATCH[2]}"
+  ep="$(date -d "${d_p} ${t_p:0:2}:${t_p:2:2}:${t_p:4:2}" +%s 2>/dev/null || echo 0)"
+  [ "$ep" -gt 0 ] || fallback_date_ok=0
+else
+  fallback_date_ok=0
+fi
+# shellcheck disable=SC2016
+if [ "$fallback_date_ok" -eq 1 ] \
+   && grep -Fq '([0-9]{8})-([0-9]{6})$' "$backup_src" \
+   && ! grep -Fq 'stamp="${base##*-}"' "$backup_src" \
+   && grep -Fq -- '--retain-days 14' "$repo/infra/systemd/jarvis-backup.service"; then
+  printf 'PASS: TC-ISSUE10-retention-fallback-and-service\n'; ok=$((ok+1))
+else
+  printf 'FAIL: TC-ISSUE10-retention-fallback-and-service\n'; fail=$((fail+1))
+fi
+
 printf 'result: ok=%d fail=%d\n' "$ok" "$fail"
 [ "$fail" -eq 0 ]

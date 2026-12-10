@@ -2102,5 +2102,23 @@ PROBE
   fi
 fi
 
+# ---------------------------------------------------------------------------
+# Issue #10: parent retains flock across dispatch_restore() and --skip-git
+# hint is emitted when git payload is absent.
+# ---------------------------------------------------------------------------
+echo "-- Issue #10: flock retention across dispatch_restore and --skip-git hint --"
+# shellcheck disable=SC2016
+if grep -Fq 'eval "dispatch_restore ${LOCK_FD}>&-"' "$driver" \
+   && ! grep -Fq 'exec {LOCK_FD}>&-' < <(sed -n '/^main()/,/^}/p' "$driver"); then
+  pass "Issue #10: driver retains parent LOCK_FD across dispatch_restore"
+else
+  fail_case "Issue #10: driver closed parent LOCK_FD before dispatch_restore"
+fi
+if grep -Fq 'pass --skip-git to restore without git' "$driver"; then
+  pass "Issue #10: driver emits --skip-git hint on absent git payload"
+else
+  fail_case "Issue #10: driver missing --skip-git hint"
+fi
+
 printf 'result: ok=%d fail=%d\n' "$ok" "$bad"
 [ "$bad" -eq 0 ]

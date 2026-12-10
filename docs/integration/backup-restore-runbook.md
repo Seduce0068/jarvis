@@ -47,13 +47,14 @@ DB 接続はスクリプト内の `psql()` ラッパーが
 
 ```bash
 # 1) dry-run: 検証と計画のみ。ファイル書き込み・サービス停止なし。
-sudo bash infra/scripts/restore-local.sh --latest
+#    ※ systemd timer 生成バックアップ（ProtectHome=yes）は git アーカイブを含まないため --skip-git を付与する。
+sudo bash infra/scripts/restore-local.sh --latest --skip-git
 
 # 2) --apply: 検証ゲート通過後に隔離先へ復元（本番データは触らない）。
-sudo bash infra/scripts/restore-local.sh --latest --apply
+sudo bash infra/scripts/restore-local.sh --latest --skip-git --apply
 
 # 3) --apply --confirm: 本番上書き（破壊的）。実行前にユーザー承認が必要。
-sudo bash infra/scripts/restore-local.sh --latest --apply --confirm
+sudo bash infra/scripts/restore-local.sh --latest --skip-git --apply --confirm
 ```
 
 **起動時 precondition（fail-closed）。** 書き込みの前に以下を検査し、不足時は
