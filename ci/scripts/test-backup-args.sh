@@ -174,6 +174,7 @@ if [[ "$base_sample" =~ ([0-9]{8})-([0-9]{6})$ ]]; then
 else
   fallback_date_ok=0
 fi
+# shellcheck disable=SC2016
 if [ "$fallback_date_ok" -eq 1 ] \
    && grep -Fq '([0-9]{8})-([0-9]{6})$' "$backup_src" \
    && ! grep -Fq 'stamp="${base##*-}"' "$backup_src" \

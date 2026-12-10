@@ -2107,6 +2107,7 @@ fi
 # hint is emitted when git payload is absent.
 # ---------------------------------------------------------------------------
 echo "-- Issue #10: flock retention across dispatch_restore and --skip-git hint --"
+# shellcheck disable=SC2016
 if grep -Fq 'eval "dispatch_restore ${LOCK_FD}>&-"' "$driver" \
    && ! grep -Fq 'exec {LOCK_FD}>&-' < <(sed -n '/^main()/,/^}/p' "$driver"); then
   pass "Issue #10: driver retains parent LOCK_FD across dispatch_restore"
