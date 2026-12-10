@@ -3137,6 +3137,7 @@ fi
 # Issue #9: smoke-mcp-gw.sh and deploy-mcp-gw-safe.sh must patch web.fetch
 # without hardcoding timeout_ms = 30000 and must check python3 exit status.
 deploy_safe_src="$repo/infra/scripts/deploy-mcp-gw-safe.sh"
+# shellcheck disable=SC2016
 if ! grep -Fq 'timeout_ms = 30000' "$smoke_src" \
    && ! grep -Fq 'timeout_ms = 30000' "$deploy_safe_src" \
    && grep -Fq 'if ! python3 - "$repo/infra/config/mcp_allowlist.toml"' "$smoke_src" \
