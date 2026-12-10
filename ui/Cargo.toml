@@ -24,11 +24,10 @@ description = "JARVIS desktop console (GPUI): human approval queue for policy-ga
 # anyhow/serde/serde_json/chrono/uuid from it and stays clear of the axum 0.7
 # HTTP server stack (and the GPUI cross-compile boundary).
 jarvis-core = { path = "../rust/jarvis-core" }
-# GPUI is not published under its own name on crates.io; `gpui-pre` is the
-# maintained snapshot (`zed@d2a4fb6`) published by the Zed authors.
-gpui = { package = "gpui-pre", version = "0.3.12" }
-# Platform entry point (`application()`), published alongside the snapshot.
-gpui_platform = { package = "gpui-pre-platform", version = "0.3.12" }
+# GPUI is published on crates.io as `gpui` 0.3.0 (zed-industries/gpui).
+gpui = "=0.3.0"
+# Platform entry point (`application()`), published alongside gpui.
+gpui_platform = "=0.3.0"
 
 # Blocking HTTP client: GPUI drives its own executor, not Tokio, so reqwest's
 # reactor is unavailable here. Requests run on GPUI's background thread pool.

@@ -48,9 +48,9 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |_window, cx| cx.new(|cx| ApprovalsView::new(base_url.clone(), token_arg.clone(), cx)),
+            move |_window, cx| cx.new(|cx| ApprovalsView::new(base_url.clone(), token_arg.clone(), cx)),
         )
-        .expect("open the JARVIS approval window");
+        .detach_and_log_err(cx);
         cx.activate(true);
     });
 }
