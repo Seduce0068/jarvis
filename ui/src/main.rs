@@ -48,7 +48,9 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            move |_window, cx| cx.new(|cx| ApprovalsView::new(base_url.clone(), token_arg.clone(), cx)),
+            move |_window, cx| {
+                cx.new(|cx| ApprovalsView::new(base_url.clone(), token_arg.clone(), cx))
+            },
         )
         .detach_and_log_err(cx);
         cx.activate(true);
