@@ -706,6 +706,13 @@ generated:
   からの相互リンク、`restore.rs` への非推奨ヘッダ、
   `infra/README.md` のレガシー記述更新。
 - [x] S9 実機隔離先復元演習 — 2026-11-23 実行済み（sudo 対話セッション利用可と判明）。`restore-local.sh --latest --skip-git --apply`（confirm なし＝本番上書き無効）を実行。PG は隔離 DB へ6テーブル復元成功、Qdrant snapshot upload は http=200 成功、config 検証 OK。ただし本番 Qdrant の `points_count=0`（Runtime Proof）のため、空コレクションに対する fail-closed ガード（points=0 拒否、回帰 :1687/:1702 で固定）が発動して演習は exit 1。本番は無傷・全8サービス active（停止サービスは逆順再起動、timer は手動再起動で復帰）、隔離 DB は cleanup 済み。**ガードは正しく動作**、元データが空なので「空の復元を拒否」は仕様どおり。git は前ラウンドで構造的に不可（postgres が <home> 0750 を through できない）ため --skip-git。根拠 `infra/scripts/restore-local.sh` / `infra/scripts/restore-local.d/{pg,qdrant}.sh`。
+  - 2026-12-05 再確認: 最新セット `onoderakeita-systemproductname-20261204-002455` は
+    COMPLETE・verify `ok=17 fail=0`（PG 3471B / Qdrant 247296B）。非 root の
+    dry-run は `BACKUP_DIR_UNREADABLE`、`--apply` は `opencode` を停止するため
+    エージェントからは実行不可。本番 Qdrant は現在も `points_count=0` で、
+    前回と同じ fail-closed ガードに当たる。外部 TTY で
+    `--latest --skip-qdrant --apply` を実行するのが次の現実的な一歩。
+
 ## follow-up（2026-11-19 Round 2 / R4 レビュー）
 
 - [x] **仕様書 REQ-7 をキュー枯渇の 503 挙動へ同期**（2026-11-19 対応済み: 仕様 REQ-7 と TC-Q1 を更新、証跡を実測 53 passed / 0 failed で再生成（`evidence/test-run-20261119-cc55d64f971a.json`）、両 index 更新、`make check-evidence` ok=6 errors=0） — 根拠
@@ -2733,8 +2740,26 @@ Runtime Proof付きで集約した。根拠は各項目の `path:line` を参照
   - 検証: `cargo fmt --all -- --check` exit 0、`cargo test -p jarvis-mcp-gw --lib --locked` 160 passed（+1）、mcp 証跡 159→160 同期し `--check` 5件すべて MATCH、`make ci-local` all gates passed、`make secret-scan` exit 0。
 - [x] allowlist 同名ツール定義の fail-closed 化 — 2026-11-22 対応済み。allowlist.rs:64-71 のロードループで `tools.insert()` の戻り値を検査し、重複名なら `bail!("allowlist contains a duplicate tool name: ...")` でファイル全体を拒否（後勝ちで requires_approval が上書きされる経路を遮断）。回帰 `new_rejects_duplicate_tool_name` を追加。根拠 `rust/jarvis-mcp-gw/src/allowlist.rs:64-71,243-276` / V-97 / confirmed。
   - 検証: fmt exit 0、mcp-gw 161 passed（+1）、証跡 160→161 同期し `--check` 5件 MATCH、clippy -D warnings exit 0。
-- [ ] **OpenCode remote MCP 設定に認証手段がなくデータプレーンを無認証運用に追いやる**
+- [x] **OpenCode remote MCP 設定に認証手段がなくデータプレーンを無認証運用に追いやる**
   - 2026-11-23 方針判断: **保留**。gateway の admin_token は Option<String> で None（未設定）が有効な legacy loopback 挙動（config.rs:79-81,145-151）。実機 jarvis-mcp-gw.service は bws run 経由でトークン注入され得るが、値は確認不可。fail-closed 化には gateway 側 require_admin_token 反転＋opencode.jsonc の remote MCP へヘッダ/トークン注入（現状 headers 指定なし）の両側変更が必要で、OpenCode 側の headers 構文確認とトークン値連携が伴う。Tailscale ネットワーク境界で代替する記録（V-59）はあるが公式クローズは保留。
+  - 2026-12-05 Runtime Proof: ローカルで `jarvis-mcp-gw` を一時 config + 生成トークンで起動し、
+    トークン無し/wrong は `/v1/execute` 401、正トークンは認証通過後に policy で 403、
+    `/mcp` も 401 を確認。空白トークンは起動時に
+    `admin_token is set but blank` で exit 1（fail-closed）。
+  - 2026-12-05 実機: `/v1/execute` はトークン無しでも 403（policy 拒否）で、
+    `/mcp` は 406。稼働中 `jarvis-mcp-gw` の env に `JARVIS_MCP_GW_ADMIN_TOKEN` は無く、
+    BWS プロジェクト（40 secrets）にも同名 secret が無い。**実機は未注入で fail-open**。
+  - 残り（要ユーザー操作）: BWS に `JARVIS_MCP_GW_ADMIN_TOKEN` を作成 →
+    `systemctl restart jarvis-mcp-gw`（sudo）→ opencode の remote MCP に
+    `x-jarvis-admin-token` ヘッダを追加。restart はこのセッションの MCP を一時切断するため、
+    作業の切れ目で実施する。
+  - 2026-12-05 完了: `/etc/jarvis/jarvis-mcp-gw.env` へ 64 hex を追記し
+    `jarvis-mcp-gw` を再起動（BWS ではなく env 経由）。`/health` 200、
+    `/v1/execute` 無/wrong 401・正トークン 403（認証通過）、`/mcp` 無 401。
+    プロセス env に `JARVIS_MCP_GW_ADMIN_TOKEN`（64）を確認。
+  - opencode 側は `~/.config/opencode/secrets/jarvis-admin-token`（600）を
+    `{file:...}` で参照する `x-jarvis-admin-token` ヘッダを `opencode.jsonc` に追加。
+    `opencode mcp list` は `jarvis-gateway connected`。稼働中 TUI は再起動後に反映。
   - 2026-11-22 並列 Verify（V-59）: 未解決（confirmed）。opencode.jsonc の remote MCP は type=remote / url=http://127.0.0.1:8082/mcp / oauth=false のまま。gateway 側は admin_token 未設定時に無認証を許す設計（non fail-closed）。Tailscale のネットワーク境界は記録されるが公式クローズ判断なし。
  —
   `infra/config/opencode/opencode.jsonc:10-14`, `rust/jarvis-mcp-gw/src/http.rs:75-81` /
