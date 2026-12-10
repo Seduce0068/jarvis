@@ -203,8 +203,11 @@ ui-test: ## GPUI 承認コンソールの検証（fmt/clippy/test）
 	@cd ui && cargo fmt -- --check && cargo clippy --all-targets --locked -- -D warnings -D clippy::undocumented_unsafe_blocks && cargo test --locked
 
 lint: ## Rust script の整形・起動確認
-	@rustfmt --check rust/scripts/*.rs scripts/doctor/*.rs scripts/utils/*.rs scripts/bootstrap/*.rs config/*.rs docs/architecture/verify.rs docs/architecture/calc.rs
+	@rustfmt --check rust/scripts/*.rs scripts/doctor/*.rs scripts/utils/*.rs scripts/bootstrap/*.rs jarvis-bootstrap.rs config/*.rs docs/architecture/verify.rs docs/architecture/calc.rs
 	@rust-script scripts/bootstrap/bootstrap.rs --help >/dev/null
+	@rust-script scripts/bootstrap/server.rs --help >/dev/null
+	@rust-script scripts/bootstrap/termux.rs --help >/dev/null
+	@rust-script jarvis-bootstrap.rs --help >/dev/null
 	@rust-script config/git-utf8.rs --help >/dev/null
 	@rust-script docs/architecture/verify.rs --help >/dev/null
 	@rust-script rust/scripts/deploy.rs --help >/dev/null
