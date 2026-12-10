@@ -6,6 +6,10 @@ use opentelemetry_sdk::trace::SdkTracerProvider;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
+#[cfg(test)]
+#[path = "test_support.rs"]
+mod test_support;
+
 /// Fixed category for a tracer-provider shutdown failure (I51-B).
 ///
 /// The raw SDK error can embed configuration details, so only this constant is
@@ -370,7 +374,7 @@ mod tests {
                     .json()
                     .with_writer(buffer.clone()),
             );
-            tracing::subscriber::with_default(subscriber, || {
+            crate::test_support::with_default(subscriber, || {
                 warn_otlp_exporter_failure(true, endpoint);
             });
         }
@@ -414,7 +418,7 @@ mod tests {
                     .json()
                     .with_writer(buffer.clone()),
             );
-            tracing::subscriber::with_default(subscriber, || {
+            crate::test_support::with_default(subscriber, || {
                 warn_tracer_shutdown_failure(&raw_err);
             });
         }
@@ -509,7 +513,7 @@ mod tests {
                     .json()
                     .with_writer(buffer.clone()),
             );
-            tracing::subscriber::with_default(subscriber, || {
+            crate::test_support::with_default(subscriber, || {
                 let provider = SdkTracerProvider::builder()
                     .with_span_processor(FailingShutdownProcessor)
                     .build();
@@ -550,7 +554,7 @@ mod tests {
                     .json()
                     .with_writer(buffer.clone()),
             );
-            tracing::subscriber::with_default(subscriber, || {
+            crate::test_support::with_default(subscriber, || {
                 let provider = SdkTracerProvider::builder().build();
                 let guard = TracerGuard { provider };
                 // First (explicit) shutdown succeeds; the Drop repeat is the

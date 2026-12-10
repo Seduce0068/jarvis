@@ -290,7 +290,7 @@ mod tests {
             .with_target(false)
             .with_writer(move || writer.clone())
             .finish();
-        tracing::subscriber::with_default(subscriber, || {
+        crate::test_support::with_default(subscriber, || {
             tracing::error!(
                 "Event processing failed: {}",
                 format!("OpenCode rejected the event prompt ({summary})")

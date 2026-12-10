@@ -38,7 +38,7 @@ qdrant-client = { workspace = true }
 reqwest = { workspace = true }
 
 # PII detection
-regex = "1.10"
+regex = "1.13"
 toml = "0.8"
 
 # Secrets

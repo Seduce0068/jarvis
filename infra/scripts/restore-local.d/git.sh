@@ -126,7 +126,7 @@ restore_git() {
 
   # 本番反映: 対象がリポジトリのトップレベルであることを確認する。
   top="$(git -C "$repo" rev-parse --show-toplevel 2>/dev/null || true)"
-  real_repo="$(cd -- "$repo" 2>/dev/null && pwd -P || true)"
+  real_repo="$(if cd -- "$repo" 2>/dev/null; then pwd -P; fi)"
   if [ -z "$top" ] || [ -z "$real_repo" ] || [ "$top" != "$real_repo" ]; then
     rm -rf -- "$tmp_dir"
     fail "対象が git 作業ツリーのトップレベルではありません: $repo" || true

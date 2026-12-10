@@ -24,9 +24,9 @@ jobs:
     # I84-A: 共通指示 §5 により参照はタグ `v1` にピン留めする（互換更新はタグの
     # 付け替え、破壊的変更は v2 を切る方針）。タグ自体は可変なので、監査用に
     # 現行の解決先をここへ記録する。
-    # 2026-11-28 確認: refs/tags/v1 -> be001085ad2983e3cca62e0f9b33f807283872b5
-    #   (Seduce0068/workflows, commit "feat: add reusable secret-gates workflow",
-    #   2026-11-23)
+    # 2026-12-07 確認: refs/tags/v1 -> 3367f29178f9313987a3b1f22a0a4d9967557cf2
+    #   (Seduce0068/workflows, commit "docs: ライセンス節を追加",
+    #   2026-12-04)
     # 再確認: `bash ci/scripts/check-workflow-pins.sh`（make check-workflow-pins、
     # make ci-local、および下記 extra_gates）が直近コメントの記録 SHA と
     # GitHub API の現行 SHA を照合し、タグの付け替えを fail-closed で検知する。
@@ -36,12 +36,19 @@ jobs:
     uses: Seduce0068/workflows/.github/workflows/rust-gates.yml@v1
     with:
       # aws-lc-sys（rustls の aws-lc-rs バックエンドが依存）のビルドに cmake が必要。
+      # shellcheck は ci/scripts/check-shell.sh extra_gate で使用する。
       apt_packages: |
         cmake
         protobuf-compiler
         gcc-aarch64-linux-gnu
         pkg-config
-        shellcheck # required by ci/scripts/check-shell.sh extra_gate
+        shellcheck
+        libfontconfig-dev
+        libfreetype-dev
+        libxkbcommon-dev
+        libxkbcommon-x11-dev
+        libwayland-dev
+        libx11-xcb-dev
       working_directory: rust
       # Global policy: unsafe blocks/functions are forbidden unless explicitly
       # justified with a documented SAFETY comment (common AGENTS.md §15).
@@ -125,6 +132,11 @@ jobs:
         make check-evidence
         make check-evidence-counts
         make secret-scan
+        # safety-test は test-rust-scripts 経由で rust-script を呼ぶため、Makefile と同じ
+        # 固定バージョン 0.36.0 を未導入時のみ --locked で導入する。
+        if ! rust-script --version 2>/dev/null | grep -Eq '0\.36\.0([^0-9]|$)'; then
+          cargo install rust-script --version 0.36.0 --locked
+        fi
         # DEPENDENCY_AUDIT_FETCH=1 は safety-test 内の check-dependency-audit.sh へ
         # 透伝され、advisory DB を refresh してから両 lock を走査する。
         # test-restore-local も safety-test に含まれるため個別呼び出しは不要（重複回避）。

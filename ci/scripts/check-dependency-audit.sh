@@ -28,7 +28,7 @@
 #     by an unpopulated cache, but the gap is explicit rather than a false
 #     "passed" claim.
 #   * CI: `extra_gates` sets DEPENDENCY_AUDIT_FETCH=1 (or passes --fetch), so
-#     `cargo audit fetch` refreshes the DB first (network READ only) and the
+#     `cargo audit update-db` refreshes the DB first (network READ only) and the
 #     subsequent --no-fetch scans are checked against fresh advisories. A
 #     failed fetch is a hard failure; CI never degrades to UNVERIFIED.
 #   * We do NOT allow fetch implicitly during a scan, and we do NOT downgrade
@@ -124,7 +124,7 @@ db_dir="$cargo_home/advisory-db"
 if [ "$fetch" -eq 1 ]; then
   # CI path: refresh the advisory DB before scanning. The fetch is a network
   # read with no repository data sent anywhere; a failure is a hard failure.
-  cargo audit fetch >/dev/null 2>&1 || fail AUDIT_FETCH_FAILED
+  cargo audit update-db >/dev/null 2>&1 || fail AUDIT_FETCH_FAILED
 else
   # Local path: --no-fetch cannot scan without a DB. Mark it UNVERIFIED rather
   # than silently passing or silently skipping the gate.

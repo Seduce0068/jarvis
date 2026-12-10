@@ -592,7 +592,7 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
 
-        let status = tracing::subscriber::with_default(subscriber, || {
+        let status = crate::test_support::with_default(subscriber, || {
             parse_event_id(GRPC_INVALID_EVENT_ID_PROBE).expect_err("malformed id is rejected")
         });
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
@@ -639,7 +639,7 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
 
-        let status = tracing::subscriber::with_default(subscriber, || {
+        let status = crate::test_support::with_default(subscriber, || {
             let request = request_with_token(Some("wrong-token"));
             authorize(&request, Some(TOKEN)).expect_err("wrong token is rejected")
         });
@@ -792,7 +792,7 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
 
-        let status = tracing::subscriber::with_default(subscriber, || {
+        let status = crate::test_support::with_default(subscriber, || {
             // I51-D: the fixed-vocabulary constructor cannot carry hostile
             // text. Keep the probe as an outer `anyhow` context so the
             // regression still proves no part of the error chain — not only
@@ -873,10 +873,11 @@ mod tests {
                 let subscriber = tracing_subscriber::fmt()
                     .without_time()
                     .with_target(false)
+                    .with_ansi(false)
                     .with_writer(move || writer.clone())
                     .finish();
 
-                tracing::subscriber::with_default(subscriber, || {
+                crate::test_support::with_default(subscriber, || {
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
