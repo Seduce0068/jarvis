@@ -126,7 +126,7 @@ generated:
   - （旧状態）repo 側は完了、実機は未導入 / inactive。隔離先での実復元検証も未実施。
     `make timer-status` → `sudo ... install-backup-timer.sh --apply` →
     確認 → 復元演習の順（ユーザー実行が必要）。
-  - 2026-11-22 並列 Verify（V-141）: 未解決（ユーザー操作）。repo 側 timer unit と install-backup-timer.sh は整備済み、2026-11-19 に実機 active/enabled 記録あり。残るは S9 実機演習。**2026-11-28 訂正**: 当時「修正済み unit（`--repo-dir` / `ProtectHome=read-only`）の実機再適用」と記録したが、同日の再適用で `--repo-dir` は postgres ユーザーが `/home/koppe`（0750）を through できず構造的に不可と判定し、repo unit から削除・`ProtectHome=yes` へ戻している（下記 2026-11-23 記録 `:699` が正）。
+  - 2026-11-22 並列 Verify（V-141）: 未解決（ユーザー操作）。repo 側 timer unit と install-backup-timer.sh は整備済み、2026-11-19 に実機 active/enabled 記録あり。残るは S9 実機演習。**2026-11-28 訂正**: 当時「修正済み unit（`--repo-dir` / `ProtectHome=read-only`）の実機再適用」と記録したが、同日の再適用で `--repo-dir` は postgres ユーザーが `/home/<user>`（0750）を through できず構造的に不可と判定し、repo unit から削除・`ProtectHome=yes` へ戻している（下記 2026-11-23 記録 `:699` が正）。
 - [ ] **P1-6** バックアップを暗号化・署名し保持期間を設定（R3-DR-002,
     R3-DR-003）
   - manifest は平文 SHA-256 のみ、署名なし。`--retain-days` は opt-in で
@@ -706,7 +706,7 @@ generated:
   からの相互リンク、`restore.rs` への非推奨ヘッダ、
   `infra/README.md` のレガシー記述更新。
 - [x] S9 実機隔離先復元演習 — 2026-11-23 実行済み（sudo 対話セッション利用可と判明）。`restore-local.sh --latest --skip-git --apply`（confirm なし＝本番上書き無効）を実行。PG は隔離 DB へ6テーブル復元成功、Qdrant snapshot upload は http=200 成功、config 検証 OK。ただし本番 Qdrant の `points_count=0`（Runtime Proof）のため、空コレクションに対する fail-closed ガード（points=0 拒否、回帰 :1687/:1702 で固定）が発動して演習は exit 1。本番は無傷・全8サービス active（停止サービスは逆順再起動、timer は手動再起動で復帰）、隔離 DB は cleanup 済み。**ガードは正しく動作**、元データが空なので「空の復元を拒否」は仕様どおり。git は前ラウンドで構造的に不可（postgres が <home> 0750 を through できない）ため --skip-git。根拠 `infra/scripts/restore-local.sh` / `infra/scripts/restore-local.d/{pg,qdrant}.sh`。
-  - 2026-12-05 再確認: 最新セット `onoderakeita-systemproductname-20261204-002455` は
+  - 2026-12-05 再確認: 最新セット `<host>-20261204-002455` は
     COMPLETE・verify `ok=17 fail=0`（PG 3471B / Qdrant 247296B）。非 root の
     dry-run は `BACKUP_DIR_UNREADABLE`、`--apply` は `opencode` を停止するため
     エージェントからは実行不可。本番 Qdrant は現在も `points_count=0` で、
