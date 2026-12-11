@@ -311,6 +311,11 @@ esac
 case "/$repo_base_val/" in
   */../*) die "env テンプレートの JARVIS_MCP_GW_BASE_DIR に .. 成分があります: $repo_env" ;;
 esac
+# 公開テンプレートは実ユーザー名を `<user>` に伏せている。置換せずに配置すると
+# 実在しないパスを指すため、プレースホルダのままのデプロイを拒否する。
+case "$repo_base_val" in
+  *'<'*|*'>'*) die "env テンプレートの JARVIS_MCP_GW_BASE_DIR がプレースホルダのままです: $repo_env" ;;
+esac
 # I56-A: egress にも BASE_DIR と同じ「同一キー重複は拒否 + 最後の割り当て行の
 # み形式検査」を適用する。先頭に空値・末尾に example.com を置いたすり抜けを
 # 許すと EnvironmentFile の最終割り当てが勝ち、deny-all が後退する。
