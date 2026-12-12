@@ -196,9 +196,17 @@ fn parse_event_id(value: &str) -> Result<uuid::Uuid, Status> {
 /// C90-R2-01: the raw string is bounded before parsing so an oversized body is
 /// rejected with the same fixed `InvalidArgument` as malformed JSON, without
 /// allocating a large `Value` first.
+///
+/// Issue #7: the parsed value is depth-checked here as well, so the gRPC
+/// ingress enforces the same nesting budget as the HTTP ingress. Without it a
+/// deep payload could reach the PII walker through this path only.
 fn parse_payload(value: &str) -> Result<serde_json::Value, Status> {
     validation::validate_payload(value).map_err(|invalid| reject_invalid_input(invalid.field))?;
-    serde_json::from_str(value).map_err(|_| reject_invalid_input("payload"))
+    let parsed: serde_json::Value =
+        serde_json::from_str(value).map_err(|_| reject_invalid_input("payload"))?;
+    validation::validate_payload_depth(&parsed)
+        .map_err(|invalid| reject_invalid_input(invalid.field))?;
+    Ok(parsed)
 }
 
 /// Build the memory entry and its response without touching the store.
@@ -444,6 +452,24 @@ mod tests {
             parse_payload(r#"{"entity_id":"light.kitchen"}"#).expect("valid payload"),
             serde_json::json!({"entity_id": "light.kitchen"})
         );
+    }
+
+    /// Issue #7: the gRPC ingress must enforce the same nesting budget as the
+    /// HTTP ingress, so a deep payload cannot reach the PII walker only through
+    /// this transport. The rejection carries the fixed message, never the body.
+    #[test]
+    fn deepest_payload_beyond_budget_is_invalid_argument() {
+        let payload_at =
+            |depth: usize| format!("{}\"leaf\"{}", r#"{"a":"#.repeat(depth), "}".repeat(depth));
+
+        let status = parse_payload(&payload_at(validation::MAX_PAYLOAD_DEPTH + 1))
+            .expect_err("an over-deep payload must be rejected");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.message(), INVALID_ARGUMENT_MESSAGE);
+        assert!(!status.message().contains("leaf"));
+
+        // Exactly at the budget is still accepted.
+        assert!(parse_payload(&payload_at(validation::MAX_PAYLOAD_DEPTH)).is_ok());
     }
 
     #[test]

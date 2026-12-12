@@ -111,6 +111,16 @@ pub(crate) mod validation {
     /// budget as `content` keeps a single event from exhausting either pipeline.
     pub(crate) const MAX_PAYLOAD_BYTES: usize = 1_048_576;
 
+    /// Maximum nesting depth of a caller-supplied event `payload` (issue #7).
+    ///
+    /// `build_context` wraps the payload two levels deep (`event.payload`)
+    /// before the PII walker runs, and the walker fails closed past
+    /// `pii::MAX_DEPTH` (128). This budget stays far below that bound, so a
+    /// payload accepted at ingress can never reach a depth the walker must
+    /// reject. Realistic event bodies nest a handful of levels; 32 is generous
+    /// while keeping the redaction walk bounded.
+    pub(crate) const MAX_PAYLOAD_DEPTH: usize = 32;
+
     /// Maximum UTF-8 byte length of a caller-supplied search `query` (C90-R2-01).
     ///
     /// A query is a short retrieval string, not a document; 64 KiB is far above
@@ -204,14 +214,27 @@ pub(crate) mod validation {
         validate_text_bytes(value, MAX_PAYLOAD_BYTES, "payload")
     }
 
-    /// Bound an already-parsed `payload` value (C90-R2-01).
+    /// Bound an already-parsed `payload` value (C90-R2-01, issue #7).
     ///
     /// The HTTP ingress deserializes the payload into a `Value` before the handler
     /// runs, so the budget is measured on the canonical serialization — the same
-    /// technique used for `metadata`. Within the limit the value is untouched;
-    /// only the size check can reject it.
+    /// technique used for `metadata`. Within the limits the value is untouched;
+    /// only the size and nesting-depth checks can reject it.
     pub(crate) fn validate_payload_value(value: &serde_json::Value) -> Result<(), InvalidInput> {
-        validate_text_bytes(&value.to_string(), MAX_PAYLOAD_BYTES, "payload")
+        validate_text_bytes(&value.to_string(), MAX_PAYLOAD_BYTES, "payload")?;
+        validate_payload_depth(value)
+    }
+
+    /// Reject a payload nested deeper than [`MAX_PAYLOAD_DEPTH`] (issue #7).
+    ///
+    /// Split from [`validate_payload_value`] so the gRPC ingress, which bounds
+    /// the raw string before parsing, can apply the depth rule without
+    /// re-serializing the parsed value.
+    pub(crate) fn validate_payload_depth(value: &serde_json::Value) -> Result<(), InvalidInput> {
+        if !depth_within(value, 0, MAX_PAYLOAD_DEPTH) {
+            return Err(InvalidInput { field: "payload" });
+        }
+        Ok(())
     }
 
     /// Bound a caller-supplied search `query` (C90-R2-01).
@@ -235,19 +258,19 @@ pub(crate) mod validation {
         validate_text_bytes(value, MAX_CORRELATION_ID_BYTES, "correlation_id")
     }
 
-    /// Depth check that stops descending as soon as the limit is exceeded, so a
-    /// hostile nested object cannot drive unbounded recursion (I57-C).
-    fn metadata_depth_within(value: &serde_json::Value, depth: usize) -> bool {
-        if depth > MAX_METADATA_DEPTH {
+    /// Depth check that stops descending as soon as `max` is exceeded, so a
+    /// hostile nested value cannot drive unbounded recursion (I57-C, issue #7).
+    fn depth_within(value: &serde_json::Value, depth: usize, max: usize) -> bool {
+        if depth > max {
             return false;
         }
         match value {
             serde_json::Value::Object(map) => map
                 .values()
-                .all(|entry| metadata_depth_within(entry, depth + 1)),
+                .all(|entry| depth_within(entry, depth + 1, max)),
             serde_json::Value::Array(items) => items
                 .iter()
-                .all(|entry| metadata_depth_within(entry, depth + 1)),
+                .all(|entry| depth_within(entry, depth + 1, max)),
             _ => true,
         }
     }
@@ -263,7 +286,7 @@ pub(crate) mod validation {
         if value.to_string().len() > MAX_METADATA_BYTES {
             return Err(InvalidInput { field: "metadata" });
         }
-        if !metadata_depth_within(value, 0) {
+        if !depth_within(value, 0, MAX_METADATA_DEPTH) {
             return Err(InvalidInput { field: "metadata" });
         }
         Ok(())
@@ -420,6 +443,55 @@ pub(crate) mod validation {
                 validate_payload_value(&over_value),
                 Err(InvalidInput { field: "payload" })
             );
+        }
+
+        /// `depth` nested single-key objects around a string leaf.
+        fn nested_to(depth: usize) -> serde_json::Value {
+            let mut value = json!("leaf");
+            for _ in 0..depth {
+                value = json!({ "nested": value });
+            }
+            value
+        }
+
+        /// Issue #7 defect 2 (ingress half): a payload nested past
+        /// [`MAX_PAYLOAD_DEPTH`] is rejected at the boundary, so the PII
+        /// walker's own depth guard is not the only defense. The rejection
+        /// carries only the fixed `payload` label.
+        #[test]
+        fn validate_payload_value_rejects_excessive_depth() {
+            assert!(
+                validate_payload_value(&nested_to(MAX_PAYLOAD_DEPTH)).is_ok(),
+                "depth {MAX_PAYLOAD_DEPTH} is accepted"
+            );
+            for depth in [MAX_PAYLOAD_DEPTH + 1, MAX_PAYLOAD_DEPTH + 2, 127, 130] {
+                assert_eq!(
+                    validate_payload_value(&nested_to(depth)),
+                    Err(InvalidInput { field: "payload" }),
+                    "depth {depth} must be rejected"
+                );
+            }
+
+            // Arrays count too, not just object keys.
+            let mut array = json!("leaf");
+            for _ in 0..MAX_PAYLOAD_DEPTH + 1 {
+                array = json!([array]);
+            }
+            assert_eq!(
+                validate_payload_value(&array),
+                Err(InvalidInput { field: "payload" })
+            );
+        }
+
+        /// Issue #7: the ingress depth budget must leave room for the two
+        /// levels `build_context` adds above the payload (`context` -> `event`
+        /// -> `payload`) before the PII walker sees it. Otherwise an accepted
+        /// payload could trip the walker's fail-closed depth error.
+        #[test]
+        fn payload_depth_budget_stays_below_pii_walker_limit() {
+            const CONTEXT_WRAPPER_DEPTH: usize = 2;
+            const _: () =
+                assert!(MAX_PAYLOAD_DEPTH + CONTEXT_WRAPPER_DEPTH < crate::pii::MAX_DEPTH);
         }
 
         /// C90-R2-01: a search `query` accepts exactly 64 KiB and rejects one

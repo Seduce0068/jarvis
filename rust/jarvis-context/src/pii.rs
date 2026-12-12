@@ -10,7 +10,14 @@ use tracing::warn;
 /// Upper bound on the value walker's recursion. `serde_json` already caps
 /// deserialized input at this depth; the guard protects programmatically
 /// built trees from exhausting the stack.
-const MAX_DEPTH: usize = 128;
+///
+/// Exceeding it is fail-closed: [`PiiFilter::filter`] returns an error rather
+/// than the unmasked subtree (issue #7 — the previous `return` skipped the
+/// remaining values and emitted them verbatim).
+pub(crate) const MAX_DEPTH: usize = 128;
+
+/// Fixed-vocabulary depth rejection. Never carries any part of the value.
+const DEPTH_LIMIT_MESSAGE: &str = "value nesting exceeds the PII redaction depth bound";
 
 /// Reject mistyped keys instead of letting `toml::from_str` silently ignore
 /// them. Without this, a typo such as `patern` instead of `patterns` parses
@@ -79,13 +86,21 @@ impl PiiFilter {
     /// Build a filter directly from a config (used by tests and embedders
     /// that keep patterns in memory instead of on disk).
     pub fn from_config(config: PiiConfig) -> Self {
-        let mut patterns = Vec::new();
+        let mut patterns: Vec<(String, Regex)> = Vec::new();
         for (name, pattern) in config.patterns {
             match Regex::new(&pattern) {
                 Ok(re) => patterns.push((name, re)),
                 Err(error) => warn!("Invalid PII pattern '{}': {}", name, error),
             }
         }
+        // INVARIANT: redaction output is order-independent across runs. A
+        // `HashMap` iterates in an unspecified order, so two patterns that
+        // overlap (e.g. a whole PEM block and a bare token inside it) would
+        // otherwise redact differently on different starts. `private_key`
+        // runs first so a key block is always consumed as one unit before
+        // narrower token patterns can fragment it; the tie-break by name
+        // makes the remaining order fully deterministic.
+        patterns.sort_by(|a, b| pattern_priority(&a.0).cmp(&pattern_priority(&b.0)));
         Self {
             patterns,
             replacement: config.redact_replacement,
@@ -114,6 +129,13 @@ impl PiiFilter {
             "uuid".into(),
             r#"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"#.into(),
         );
+        // Same fail-closed PEM block as the shipped TOML: the fallback path
+        // (missing/invalid config file) must not disclose key material.
+        m.insert(
+            "private_key".into(),
+            r#"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"#
+                .into(),
+        );
         m
     }
 
@@ -121,7 +143,7 @@ impl PiiFilter {
         if !self.enabled {
             return Ok(value);
         }
-        self.filter_value(&mut value, 0);
+        self.filter_value(&mut value, 0)?;
         Ok(value)
     }
 
@@ -171,15 +193,15 @@ impl PiiFilter {
         }
     }
 
-    fn filter_value(&self, value: &mut Value, depth: usize) {
+    fn filter_value(&self, value: &mut Value, depth: usize) -> Result<()> {
         if depth > MAX_DEPTH {
-            return;
+            return Err(crate::error::ContextError::Pii(DEPTH_LIMIT_MESSAGE.into()).into());
         }
         match value {
             Value::String(s) => *s = self.redact_string(s),
             Value::Array(arr) => {
                 for item in arr {
-                    self.filter_value(item, depth + 1);
+                    self.filter_value(item, depth + 1)?;
                 }
             }
             Value::Object(obj) => {
@@ -196,7 +218,7 @@ impl PiiFilter {
                     } else {
                         key
                     };
-                    self.filter_value(&mut v, depth + 1);
+                    self.filter_value(&mut v, depth + 1)?;
                     let unique_key = Self::unique_key(&rebuilt, base_key);
                     rebuilt.insert(unique_key, v);
                 }
@@ -204,6 +226,18 @@ impl PiiFilter {
             }
             _ => {}
         }
+        Ok(())
+    }
+}
+
+/// Ordering rank for [`PiiFilter::from_config`].
+///
+/// Whole-block patterns sort before everything else, and the pattern name
+/// breaks the remaining ties, so the sequence is identical on every start.
+fn pattern_priority(name: &str) -> (u8, &str) {
+    match name {
+        "private_key" => (0, name),
+        _ => (1, name),
     }
 }
 
@@ -372,7 +406,7 @@ mod tests {
 
     /// I86-A: the shipped TOML must deserialize into the current `PiiConfig`
     /// schema. With patterns at the top level `toml::from_str` ignored them
-    /// and silently fell back to the six default patterns.
+    /// and silently fell back to the small default pattern set.
     #[test]
     fn shipped_pii_config_matches_pii_config_schema() {
         const SHIPPED: &str = include_str!("../../../infra/config/pii_patterns.toml");
@@ -406,7 +440,7 @@ mod tests {
 
     /// I86-A: loading the shipped config must not warn (no read/parse or
     /// invalid-regex failure), and its extra patterns must redact AWS,
-    /// GitHub and JWT values that the six-pattern default omitted.
+    /// GitHub and JWT values that the small default pattern set omitted.
     #[test]
     fn shipped_config_loads_without_warning_and_redacts_provider_tokens() {
         const PROBE: &str = "pii-config-capture-probe";
@@ -499,8 +533,8 @@ email = "[a-z]+@[a-z]+"
             "unknown-key parse failure must warn: {logs}"
         );
 
-        // Fail-closed: redaction stays enabled with the six default patterns,
-        // not an empty set and not the partly typo'd on-disk config.
+        // Fail-closed: redaction stays enabled with the shipped default
+        // patterns, not an empty set and not the partly typo'd on-disk config.
         assert!(filter.enabled, "filter stays enabled after fallback");
         assert_eq!(filter.replacement, "[REDACTED]");
         assert_eq!(
@@ -622,9 +656,11 @@ email = "[a-z]+@[a-z]+"
         assert_eq!(out["id=[REDACTED]"], "ok");
     }
 
-    /// I12-E: the depth guard prevents stack exhaustion on programmatically
-    /// built trees deeper than serde_json's own parse limit; shallow redaction
-    /// must still work.
+    /// I12-E / issue #7: the depth guard prevents stack exhaustion on
+    /// programmatically built trees deeper than serde_json's own parse limit,
+    /// and now fails closed. The old `return` left the over-deep subtree
+    /// unmasked; an error or a redacted subtree is acceptable, silent
+    /// passthrough is not.
     #[test]
     fn deeply_nested_value_does_not_overflow_stack() {
         let mut deep = json!("user@example.com");
@@ -632,10 +668,146 @@ email = "[a-z]+@[a-z]+"
             deep = json!({ "nested": deep });
         }
         let value = json!({ "email": "user@example.com", "deep": deep });
-        let out = filter(true).filter(value).expect("filter runs");
+        match filter(true).filter(value) {
+            Ok(out) => {
+                assert_eq!(out["email"], "[REDACTED]");
+                let rendered = out.to_string();
+                assert!(
+                    !rendered.contains("user@example.com"),
+                    "over-deep subtree leaked: {rendered}"
+                );
+            }
+            Err(error) => assert!(
+                !error.to_string().contains("user@example.com"),
+                "depth error must not carry PII"
+            ),
+        }
+    }
 
-        assert_eq!(out["email"], "[REDACTED]");
-        assert!(out["deep"].is_object());
+    /// Build a filter from the shipped TOML so the on-disk regexes (not a
+    /// test-local copy) are what these regressions exercise.
+    fn shipped_filter() -> PiiFilter {
+        const SHIPPED: &str = include_str!("../../../infra/config/pii_patterns.toml");
+        let parsed: PiiConfig = toml::from_str(SHIPPED).expect("shipped TOML matches PiiConfig");
+        PiiFilter::from_config(parsed)
+    }
+
+    /// Deterministic PEM body: base64-ish lines plus a short tail, so neither
+    /// accidental token patterns nor line wrapping can explain a passing
+    /// assertion.
+    const PEM_BODY: &str = r"MIIEowIBAAKCAQEA4f5wg5l2hKsTeNem/V41fGnJm6gOdrj8ym3rFkEjWT2bt/
+8d0KQ0aXgKkQ0uP9qM0fQ0SGZ0hQ0yF0kP0vQ0wR0sT0uV0xY0zA0B0C0D0E0F0
+G0H0I0J0K0L0M0N0O0P0Q0R0S0T0U0V0W0X0Y0Z0a0b0c0d0e0f0g0h0i0j0
+k0lM0nO0pQ0rS0tU0vW0xY0z";
+
+    /// A complete PEM block for `label` (an empty label is the unqualified
+    /// `PRIVATE KEY` header used by PKCS#8).
+    fn pem_private_key(label: &str) -> String {
+        format!("-----BEGIN {label}PRIVATE KEY-----\n{PEM_BODY}\n-----END {label}PRIVATE KEY-----")
+    }
+
+    /// Issue #7 defect 1: the header-only pattern matched `-----BEGIN ...-----`
+    /// and left the base64 body on the wire. Every common PEM label, including
+    /// the encrypted form, must collapse to the single replacement.
+    #[test]
+    fn pem_private_key_block_is_fully_redacted() {
+        let filter = shipped_filter();
+        for label in ["RSA ", "EC ", "DSA ", "OPENSSH ", "ENCRYPTED ", ""] {
+            let pem = pem_private_key(label);
+            let input = format!("before\n{pem}\nafter");
+            let out = filter.filter(json!({ "key": input })).expect("filter runs");
+            let redacted = out["key"].as_str().expect("string value");
+
+            assert_eq!(
+                redacted, "before\n[REDACTED]\nafter",
+                "{label}PRIVATE KEY must be replaced as a whole block"
+            );
+            for fragment in ["PRIVATE KEY", "MIIEow", "8d0KQ0", "H0I0J0"] {
+                assert!(
+                    !redacted.contains(fragment),
+                    "{label}PRIVATE KEY leaked {fragment}: {redacted}"
+                );
+            }
+        }
+    }
+
+    /// Issue #7 defect 1, truncated form: a block whose END line is missing (or
+    /// cut mid-line) must still lose its body. `.*?` alone would stop at the
+    /// end of the text only if an END match exists, so the `$` alternative is
+    /// the fail-closed path this pins.
+    #[test]
+    fn pem_private_key_without_end_fails_closed() {
+        let filter = shipped_filter();
+        let header = "-----BEGIN OPENSSH PRIVATE KEY-----";
+        for tail in [
+            // No END line at all.
+            format!("\n{PEM_BODY}\n"),
+            // END line cut mid-label, so no complete END match exists.
+            format!("\n{PEM_BODY}\n-----END OPENSSH PRIVA"),
+        ] {
+            let input = format!("token: {header}{tail}");
+            let out = filter.filter(json!({ "key": input })).expect("filter runs");
+            let redacted = out["key"].as_str().expect("string value");
+            assert!(
+                redacted.contains("[REDACTED]"),
+                "truncated block must be redacted: {redacted}"
+            );
+            for fragment in ["PRIVATE KEY", "MIIEow", "4f5wg5l2hKsTeNem"] {
+                assert!(
+                    !redacted.contains(fragment),
+                    "truncated PEM leaked {fragment}: {redacted}"
+                );
+            }
+        }
+    }
+
+    /// Issue #7 defect 2: nesting past the walker bound must fail closed at
+    /// every depth from 127 to 130 — the event payload's leaf PII must never
+    /// reach the output. An error or a redacted subtree is acceptable.
+    #[test]
+    fn depth_limit_is_fail_closed_for_127_to_130_nesting() {
+        for depth in [127usize, 128, 129, 130] {
+            let mut value = json!("user@example.com");
+            for _ in 0..depth {
+                value = json!({ "nested": value });
+            }
+            let out = match filter(true).filter(value) {
+                Ok(out) => out,
+                Err(error) => {
+                    assert!(
+                        !error.to_string().contains("user@example.com"),
+                        "depth error must not carry PII"
+                    );
+                    continue;
+                }
+            };
+            let rendered = out.to_string();
+            assert!(
+                !rendered.contains("user@example.com"),
+                "leaf PII survived {depth} levels of nesting: {rendered}"
+            );
+        }
+    }
+
+    /// Issue #7 defect 1 companion: a key whose name is a PEM header must not
+    /// smuggle the body through as an object key either.
+    #[test]
+    fn pem_private_key_header_in_object_key_is_redacted() {
+        let filter = shipped_filter();
+        let key = pem_private_key("RSA ");
+        let out = filter
+            .filter(json!({ key.clone(): "value" }))
+            .expect("filter runs");
+        let obj = out.as_object().expect("object");
+        assert_eq!(obj.len(), 1);
+        for emitted in obj.keys() {
+            for fragment in ["PRIVATE KEY", "MIIEow"] {
+                assert!(
+                    !emitted.contains(fragment),
+                    "PEM key survived as an object key: {emitted}"
+                );
+            }
+        }
     }
 
     /// I26-C regression: two distinct PII keys collapse to the same
