@@ -1,6 +1,6 @@
 # JARVIS Makefile — 共通操作
 
-.PHONY: help bootstrap-server bootstrap-server-dry bootstrap-server-minimal bootstrap-server-minimal-dry bootstrap-termux bootstrap-termux-boot doctor phone-status test test-rust-scripts test-restore-local lint lint-md print-markdownlint-version clean deploy deploy-dry deploy-mcp-gw ui-build ui-run ui-test backup-preflight ci-local secret-scan safety-test install-backup-timer install-verify-backup verify-backup test-verify-backup test-backup-args test-workflow-pins timer-status check-shell check-workflow-pins check-toml check-dependency-audit print-cargo-audit-version check-evidence check-evidence-counts init-config
+.PHONY: help bootstrap-server bootstrap-server-dry bootstrap-server-minimal bootstrap-server-minimal-dry bootstrap-termux bootstrap-termux-boot doctor phone-status test test-rust-scripts test-restore-local lint lint-md print-markdownlint-version clean deploy deploy-dry deploy-mcp-gw ui-build ui-run ui-test backup-preflight ci-local secret-scan safety-test install-backup-timer install-verify-backup verify-backup test-verify-backup test-backup-args test-workflow-pins timer-status check-shell check-workflow-pins check-toml check-dependency-audit check-opencode-permissions print-cargo-audit-version check-evidence check-evidence-counts init-config
 
 # 既定値
 CARGO_AUDIT_VERSION ?= 0.23.0
@@ -34,9 +34,12 @@ help: ## ヘルプ表示
 # 意図的な変更として記録し、各メタブロックの pin と同時に見直す（ローカルの
 # インストール／キャッシュ上の解決版は 0.36.0）。
 # 補足: ローカルの `make ci-local` / `make safety-test` は test-rust-scripts 経由で
-# rust-script --test を実行する（backup/deploy/restore・1 件でも失敗すれば非ゼロ）。
+# rust-script --test を実行する（backup/deploy/restore/bootstrap・1 件でも失敗すれば非ゼロ）。
 # 一方 CI ランナーには rust-script が未導入で本体バージョンの pin も未確定のため、
 # ci.yml の extra_gates には追加しない（スコープ外）。
+# bootstrap は取得した OpenCode インストーラの SHA-256 を検証するため `sha2` を
+# 直接依存に持つ。rust-script は lock を使わないため、`=0.10.9` の exact 要件で
+# 固定する（`rust/Cargo.lock` の解決版とは独立）。
 # 更新時はこのコメントと各スクリプトのメタブロックを同時に見直すこと。
 
 bootstrap-server: ## サーバー(Linux/VPS)をブートストラップ
@@ -82,6 +85,7 @@ ci-local: ## 主要ゲートのローカル代替（CI の aarch64 クロス/Doc
 	@bash ci/scripts/test-setup-selfhost-tmp.sh
 	@python3 ci/scripts/secret_scan.py
 	@bash ci/scripts/check-shell.sh
+	@bash ci/scripts/check-opencode-permissions.sh
 	@bash ci/scripts/check-workflow-pins.sh
 	@bash ci/scripts/test-workflow-pins.sh
 	@bash ci/scripts/check-toml.sh
@@ -105,6 +109,7 @@ safety-test: ## レガシー fail-closed とバックアップ検証ロジック
 	@bash ci/scripts/test-lint-md.sh
 	@bash ci/scripts/test-setup-selfhost-tmp.sh
 	@DEPENDENCY_AUDIT_FETCH=$${DEPENDENCY_AUDIT_FETCH:-} bash ci/scripts/check-dependency-audit.sh
+	@bash ci/scripts/check-opencode-permissions.sh
 	@bash ci/scripts/test-workflow-pins.sh
 	@bash ci/scripts/test-verify-backup.sh
 	@bash ci/scripts/test-backup-args.sh
@@ -136,6 +141,9 @@ check-evidence-counts: ## 証跡 JSON の results と実 suite の導出件数�
 
 check-shell: ## 全 tracked *.sh の静的解析（bash -n / shellcheck）
 	@bash ci/scripts/check-shell.sh
+
+check-opencode-permissions: ## OpenCode 設定の deny 集合ドリフトを検証
+	@bash ci/scripts/check-opencode-permissions.sh
 
 # R4/R5: 差分ベースは MD_LINT_BASE（既定 HEAD）、モードは MD_LINT_MODE（既定 working、
 # pre-commit は staged）。--all は baseline 456 issues 解消後のみ MD_LINT_ARGS で渡す。
@@ -217,10 +225,11 @@ lint: ## Rust script の整形・起動確認
 	@rust-script scripts/utils/phone-status-json.rs --help >/dev/null
 	@rust-script config/shell-locale.rs >/dev/null
 
-test-rust-scripts: ## rust-script 単体テスト（backup/deploy/restore・失敗時は非ゼロ終了）
+test-rust-scripts: ## rust-script 単体テスト（backup/deploy/restore/bootstrap・失敗時は非ゼロ終了）
 	@rust-script --test rust/scripts/backup.rs
 	@rust-script --test rust/scripts/deploy.rs
 	@rust-script --test rust/scripts/restore.rs
+	@rust-script --test scripts/bootstrap/bootstrap.rs
 
 test: ## Rust workspace と rust-script のテスト
 	@cd rust && cargo test --workspace --locked
