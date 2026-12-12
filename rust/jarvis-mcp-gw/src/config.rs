@@ -650,9 +650,9 @@ mcp_principal = "opencode"
         }
     }
 
-    /// The split is pointless if both sides use the same secret: a data-plane
-    /// credential would then authorize `RegisterMcpServer`. The real startup
-    /// path must reject it.
+    /// The split is pointless if both sides use the same secret, because a
+    /// data-plane credential would then authorize `RegisterMcpServer`. The
+    /// real startup path must reject it.
     #[test]
     fn load_from_path_rejects_identical_client_and_admin_tokens() {
         let dir = std::env::temp_dir().join("jarvis-mcp-gw-config-identical-tokens");
