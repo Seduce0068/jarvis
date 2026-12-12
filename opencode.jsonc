@@ -19,6 +19,9 @@
   // (ruleset.rs:123-142, agent.rs:811-824, 1132-1168). For bash the target is
   // the command string, for read/edit/glob/grep/list it is the file path.
   // Keep dev work flowing with "*": "allow" plus targeted secret denials.
+  // Substring matching cannot cover every spelling (quoting, spaces, nested
+  // symlinks). Treat OS file permissions as the primary boundary: this list
+  // only narrows what the agent runtime puts into its own context.
   "permission": {
     "read": {
       "*.env*": "deny",
@@ -27,7 +30,11 @@
       "*.key*": "deny",
       "*.pem*": "deny",
       "*id_rsa*": "deny",
+      "*id_ed25519*": "deny",
       "*.kdbx*": "deny",
+      "*.netrc*": "deny",
+      "*.pgpass*": "deny",
+      "*printenv*": "deny",
       "*secrets/*": "deny",
       "*.ssh/*": "deny",
       "*.aws/*": "deny",
@@ -42,7 +49,11 @@
       "*.key*": "deny",
       "*.pem*": "deny",
       "*id_rsa*": "deny",
+      "*id_ed25519*": "deny",
       "*.kdbx*": "deny",
+      "*.netrc*": "deny",
+      "*.pgpass*": "deny",
+      "*printenv*": "deny",
       "*secrets/*": "deny",
       "*.ssh/*": "deny",
       "*.aws/*": "deny",
@@ -60,7 +71,11 @@
       "*.key*": "deny",
       "*.pem*": "deny",
       "*id_rsa*": "deny",
+      "*id_ed25519*": "deny",
       "*.kdbx*": "deny",
+      "*.netrc*": "deny",
+      "*.pgpass*": "deny",
+      "*printenv*": "deny",
       "*secrets/*": "deny",
       "*.ssh/*": "deny",
       "*.aws/*": "deny",
@@ -79,6 +94,7 @@
       "*secrets/*": "deny",
       "*.ssh/*": "deny",
       "*.aws/*": "deny",
+      "*.kube/*": "deny",
       "*.config/gcloud/*": "deny"
     },
     "glob": {
@@ -87,10 +103,18 @@
       "*bws.env*": "deny",
       "*.key*": "deny",
       "*.pem*": "deny",
+      "*id_rsa*": "deny",
+      "*id_ed25519*": "deny",
+      "*.kdbx*": "deny",
+      "*.netrc*": "deny",
+      "*.pgpass*": "deny",
+      "*printenv*": "deny",
       "*secrets/*": "deny",
       "*.ssh/*": "deny",
       "*.aws/*": "deny",
-      "*.config/gcloud/*": "deny"
+      "*.kube/*": "deny",
+      "*.config/gcloud/*": "deny",
+      "*.npmrc*": "deny"
     },
     "grep": {
       "*": "allow",
@@ -98,10 +122,18 @@
       "*bws.env*": "deny",
       "*.key*": "deny",
       "*.pem*": "deny",
+      "*id_rsa*": "deny",
+      "*id_ed25519*": "deny",
+      "*.kdbx*": "deny",
+      "*.netrc*": "deny",
+      "*.pgpass*": "deny",
+      "*printenv*": "deny",
       "*secrets/*": "deny",
       "*.ssh/*": "deny",
       "*.aws/*": "deny",
-      "*.config/gcloud/*": "deny"
+      "*.kube/*": "deny",
+      "*.config/gcloud/*": "deny",
+      "*.npmrc*": "deny"
     },
     "list": {
       "*": "allow",
@@ -109,10 +141,18 @@
       "*bws.env*": "deny",
       "*.key*": "deny",
       "*.pem*": "deny",
+      "*id_rsa*": "deny",
+      "*id_ed25519*": "deny",
+      "*.kdbx*": "deny",
+      "*.netrc*": "deny",
+      "*.pgpass*": "deny",
+      "*printenv*": "deny",
       "*secrets/*": "deny",
       "*.ssh/*": "deny",
       "*.aws/*": "deny",
-      "*.config/gcloud/*": "deny"
+      "*.kube/*": "deny",
+      "*.config/gcloud/*": "deny",
+      "*.npmrc*": "deny"
     },
     "patch": {
       "*": "allow",
@@ -121,10 +161,18 @@
       "*bws.env*": "deny",
       "*.key*": "deny",
       "*.pem*": "deny",
+      "*id_rsa*": "deny",
+      "*id_ed25519*": "deny",
+      "*.kdbx*": "deny",
+      "*.netrc*": "deny",
+      "*.pgpass*": "deny",
+      "*printenv*": "deny",
       "*secrets/*": "deny",
       "*.ssh/*": "deny",
       "*.aws/*": "deny",
-      "*.config/gcloud/*": "deny"
+      "*.kube/*": "deny",
+      "*.config/gcloud/*": "deny",
+      "*.npmrc*": "deny"
     },
     "webfetch": "allow",
     "websearch": "allow"
@@ -156,10 +204,15 @@
           "*.key*": "deny",
           "*.pem*": "deny",
           "*id_rsa*": "deny",
+          "*id_ed25519*": "deny",
           "*.kdbx*": "deny",
+          "*.netrc*": "deny",
+          "*.pgpass*": "deny",
+          "*printenv*": "deny",
           "*secrets/*": "deny",
           "*.ssh/*": "deny",
           "*.aws/*": "deny",
+          "*.kube/*": "deny",
           "*.config/gcloud/*": "deny",
           "*.npmrc*": "deny"
         },
@@ -170,10 +223,15 @@
           "*.key*": "deny",
           "*.pem*": "deny",
           "*id_rsa*": "deny",
+          "*id_ed25519*": "deny",
           "*.kdbx*": "deny",
+          "*.netrc*": "deny",
+          "*.pgpass*": "deny",
+          "*printenv*": "deny",
           "*secrets/*": "deny",
           "*.ssh/*": "deny",
           "*.aws/*": "deny",
+          "*.kube/*": "deny",
           "*.config/gcloud/*": "deny",
           "*.npmrc*": "deny"
         },
@@ -184,10 +242,15 @@
           "*.key*": "deny",
           "*.pem*": "deny",
           "*id_rsa*": "deny",
+          "*id_ed25519*": "deny",
           "*.kdbx*": "deny",
+          "*.netrc*": "deny",
+          "*.pgpass*": "deny",
+          "*printenv*": "deny",
           "*secrets/*": "deny",
           "*.ssh/*": "deny",
           "*.aws/*": "deny",
+          "*.kube/*": "deny",
           "*.config/gcloud/*": "deny",
           "*.npmrc*": "deny"
         },
@@ -215,16 +278,23 @@
       "permission": {
         "bash": { "*": "deny" },
         "edit": { "*": "deny" },
+        "patch": "deny",
+        "task": "deny",
         "read": {
           "*.env*": "deny",
           "*bws.env*": "deny",
           "*.key*": "deny",
           "*.pem*": "deny",
           "*id_rsa*": "deny",
+          "*id_ed25519*": "deny",
           "*.kdbx*": "deny",
+          "*.netrc*": "deny",
+          "*.pgpass*": "deny",
+          "*printenv*": "deny",
           "*secrets/*": "deny",
           "*.ssh/*": "deny",
           "*.aws/*": "deny",
+          "*.kube/*": "deny",
           "*.config/gcloud/*": "deny",
           "*.npmrc*": "deny"
         },

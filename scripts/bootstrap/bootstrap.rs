@@ -2,14 +2,17 @@
 /// [dependencies]
 /// anyhow = "=1.0.104"
 /// clap = { version = "4.5", features = ["derive"] }
+/// sha2 = "=0.10.9"
 /// ```
 // Bootstrap JARVIS server or Termux environment.
 use anyhow::{bail, Context, Result};
 use clap::Parser;
+use sha2::{Digest, Sha256};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const SERVER_ENV: &str = r#"# Do not commit this file.
 # Home Assistant MCP:
@@ -28,6 +31,15 @@ const MOBILE_ENV: &str = r#"# Generated placeholder; keep Android MCP private.
 ANDROID_MCP_BIND=127.0.0.1
 ANDROID_MCP_PORT=8765
 "#;
+
+// INVARIANT: this pin is the SHA-256 of the body served by
+// https://opencode.ai/v2/install; the installer is executed only after the
+// downloaded bytes match it. JARVIS_OPENCODE_INSTALLER_SHA256 overrides the pin
+// for upstream refreshes. An empty pin fails closed.
+const OPENCODE_INSTALLER_SHA256: &str =
+    "d29b6c2dd5b05c554f9fdf30641f94f5ecdd595ceaafa91b74fa5b352800004a";
+const OPENCODE_INSTALLER_SHA256_ENV: &str = "JARVIS_OPENCODE_INSTALLER_SHA256";
+const OPENCODE_INSTALLER_MAX_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -250,10 +262,76 @@ fn install_opencode(args: &Args) -> Result<()> {
         return Ok(());
     }
     if args.dry_run {
-        println!("DRY RUN: download official OpenCode installer and run it");
+        println!("DRY RUN: download the OpenCode installer, verify its SHA-256, then run it");
         return Ok(());
     }
-    let installer = env::temp_dir().join(format!("jarvis-opencode-install-{}", std::process::id()));
+    // INVARIANT: the guard outlives the download, the check and the installer
+    // run, so the private directory is removed on success and on every error
+    // path (`?` propagation included).
+    let scratch = ScratchDir::create()?;
+    let installer = scratch.path().join("install.sh");
+    download_installer(&installer)?;
+    verify_installer(&installer)?;
+    let status = Command::new("bash")
+        .arg(&installer)
+        .status()
+        .context("execute OpenCode installer")?;
+    ensure_success(status, "OpenCode installer")?;
+    println!("OpenCode installed under ~/.local/bin; ensure that directory is on PATH.");
+    Ok(())
+}
+
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn create() -> Result<Self> {
+        use std::io::ErrorKind;
+        use std::os::unix::fs::DirBuilderExt;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("system clock is before the Unix epoch")?
+            .as_nanos();
+        let parent = env::temp_dir();
+        for attempt in 0..16u32 {
+            let candidate = parent.join(format!(
+                "jarvis-opencode-{}-{nanos}-{attempt}",
+                std::process::id()
+            ));
+            match fs::DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => return Ok(Self(candidate)),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| format!("create {}", candidate.display()))
+                }
+            }
+        }
+        bail!("could not create a private scratch directory")
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn download_installer(installer: &Path) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // INVARIANT: the destination is created exclusively inside the 0o700
+    // scratch directory before curl runs, so a pre-planted symlink or file
+    // cannot redirect the download and no other user can write the target.
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(installer)
+        .with_context(|| format!("create {}", installer.display()))?;
     let status = Command::new("curl")
         .args([
             "--fail",
@@ -265,18 +343,57 @@ fn install_opencode(args: &Args) -> Result<()> {
             "https://opencode.ai/v2/install",
             "--output",
         ])
-        .arg(&installer)
+        .arg(installer)
         .status()
         .context("download OpenCode installer")?;
-    ensure_success(status, "curl installer")?;
-    let status = Command::new("bash")
-        .arg(&installer)
-        .status()
-        .context("execute OpenCode installer")?;
-    let _ = fs::remove_file(&installer);
-    ensure_success(status, "OpenCode installer")?;
-    println!("OpenCode installed under ~/.local/bin; ensure that directory is on PATH.");
+    ensure_success(status, "curl installer")
+}
+
+fn verify_installer(installer: &Path) -> Result<()> {
+    let metadata =
+        fs::metadata(installer).with_context(|| format!("inspect {}", installer.display()))?;
+    if !metadata.is_file() {
+        bail!("downloaded OpenCode installer is not a regular file");
+    }
+    if metadata.len() > OPENCODE_INSTALLER_MAX_BYTES {
+        bail!("downloaded OpenCode installer is larger than the accepted limit");
+    }
+    let expected = expected_installer_sha256();
+    if expected.is_empty() {
+        bail!("no OpenCode installer checksum is configured; refusing to execute it");
+    }
+    if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("the configured OpenCode installer checksum is not a SHA-256 hex digest");
+    }
+    // INVARIANT: a mismatch reports neither the expected nor the observed
+    // digest, and bash is reached only after this function returns Ok.
+    if sha256_file(installer)? != expected {
+        bail!("downloaded OpenCode installer does not match the pinned checksum");
+    }
     Ok(())
+}
+
+fn expected_installer_sha256() -> String {
+    match env::var(OPENCODE_INSTALLER_SHA256_ENV) {
+        Ok(value) if !value.trim().is_empty() => value.trim().to_ascii_lowercase(),
+        _ => OPENCODE_INSTALLER_SHA256.to_ascii_lowercase(),
+    }
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    use std::io::Read;
+
+    let mut file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 fn bootstrap_termux(args: &Args, root: &Path, source_root: &Path) -> Result<()> {
@@ -378,7 +495,21 @@ fn executable_on_path(command: &str) -> bool {
     env::var_os("PATH")
         .into_iter()
         .flat_map(|paths| env::split_paths(&paths).collect::<Vec<_>>())
-        .any(|directory| directory.join(command).is_file())
+        .any(|directory| is_executable_file(&directory.join(command)))
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::metadata(path)
+        .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
 }
 
 fn is_termux() -> bool {
