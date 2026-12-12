@@ -156,12 +156,14 @@ impl PolicyEngine {
     /// Cedar ABAC. Deny-overrides and fail-closed.
     ///
     /// A Casbin allow is provisional: when the loaded Cedar set contains at
-    /// least one `forbid`, the request is re-evaluated against the full set and
-    /// a matched `forbid` denies it. A policy set without any `forbid` skips
-    /// the gate entirely, so the RBAC fast path is unchanged for the default
-    /// deployment. Casbin and ABAC failures surface as `Err` (the transports
-    /// turn them into a deny with a fixed reason); a failure of the `forbid`
-    /// gate itself is already a deny here.
+    /// least one `forbid`, the request is re-evaluated against the
+    /// `forbid`-only projection and a matched `forbid` denies it (a `permit`
+    /// error cannot deny, and a `forbid` that fails to evaluate still wins).
+    /// A policy set without any `forbid` skips the gate entirely, so the RBAC
+    /// fast path is unchanged for the default deployment. Casbin and ABAC
+    /// failures surface as `Err` (the transports turn them into a deny with a
+    /// fixed reason); a failure of the `forbid` gate itself is already a deny
+    /// here.
     pub(crate) async fn decide(
         &self,
         principal: &str,

@@ -3,13 +3,14 @@
 use anyhow::{Context as AnyhowContext, Result};
 use casbin::{CoreApi, DefaultModel, Enforcer, FileAdapter, MgmtApi};
 use cedar_policy::{
-    Authorizer, Context, Decision, Effect, Entities, EntityId, EntityTypeName, EntityUid, Policy,
-    PolicyId, PolicySet, Request as CedarRequest, Schema, ValidationMode, Validator,
+    AuthorizationError, Authorizer, Context, Decision, Effect, Entities, EntityId, EntityTypeName,
+    EntityUid, Policy, PolicyId, PolicySet, Request as CedarRequest, Schema, ValidationMode,
+    Validator,
 };
 use serde_json::Value;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, RwLock as StdRwLock};
 use tokio::sync::RwLock;
 use tracing::instrument;
@@ -138,10 +139,76 @@ fn request_entity_uids(
     )
 }
 
-fn policy_set_has_forbid(policies: &PolicySet) -> bool {
-    policies
+/// The `forbid`-only projection of a policy set.
+///
+/// INVARIANT: the deny-overrides gate evaluates this projection alone, so a
+/// `permit` whose condition errors can neither deny a request nor be
+/// misreported as a `forbid` match. `Policy::id` is the identity used by
+/// diagnostics, and a set loaded from disk cannot repeat an id, so the
+/// projection keeps every `forbid`.
+fn forbid_only_policies(policies: &PolicySet) -> PolicySet {
+    let mut forbids = PolicySet::new();
+    for policy in policies
         .policies()
-        .any(|policy| policy.effect() == Effect::Forbid)
+        .filter(|policy| policy.effect() == Effect::Forbid)
+    {
+        if let Err(err) = forbids.add(policy.clone()) {
+            // Unreachable for a set parsed from disk (duplicate ids are a parse
+            // error); keep the projection total instead of panicking if a
+            // future caller hands in a set built another way.
+            tracing::warn!("Skipping a forbid policy while building the gate set: {err}");
+        }
+    }
+    forbids
+}
+
+/// The `PolicyId`s of a `forbid`-only projection.
+fn forbid_policy_ids(forbids: &PolicySet) -> HashSet<PolicyId> {
+    forbids
+        .policies()
+        .map(|policy| policy.id().clone())
+        .collect()
+}
+
+/// `true` when the authorizer error came from a policy in the forbid set.
+fn is_forbid_error(err: &AuthorizationError, forbid_ids: &HashSet<PolicyId>) -> bool {
+    match err {
+        AuthorizationError::PolicyEvaluationError(inner) => forbid_ids.contains(inner.policy_id()),
+    }
+}
+
+/// The part of `context` that Cedar can represent.
+///
+/// INVARIANT: Cedar has no float and no null, so both are dropped (the whole
+/// key, or the whole array element) rather than coerced: a coercion would
+/// change an attribute's type, and [`Context::from_json_value`] rejects the raw
+/// values outright, which would deny every request carrying one. The event
+/// router sends `score: f32` (plus optional nulls), so a single unrepresentable
+/// attribute must not stop event delivery. Integers, booleans, strings, arrays
+/// and records keep their JSON shape. `None` means the value is itself
+/// unrepresentable (only possible at the root).
+fn cedar_context_value(value: &Value) -> Option<Value> {
+    match value {
+        Value::Null => None,
+        Value::Number(number) => {
+            // `as_i64`/`as_u64` are `None` exactly for fractional numbers
+            // (including exponent forms that are not integral).
+            (number.as_i64().is_some() || number.as_u64().is_some())
+                .then(|| Value::Number(number.clone()))
+        }
+        Value::Bool(_) | Value::String(_) => Some(value.clone()),
+        Value::Array(items) => Some(Value::Array(
+            items.iter().filter_map(cedar_context_value).collect(),
+        )),
+        Value::Object(fields) => Some(Value::Object(
+            fields
+                .iter()
+                .filter_map(|(key, value)| {
+                    cedar_context_value(value).map(|value| (key.clone(), value))
+                })
+                .collect(),
+        )),
+    }
 }
 
 pub struct CedarEngine {
@@ -150,13 +217,14 @@ pub struct CedarEngine {
     /// in-memory snapshot without `&mut self` (the engine is shared behind
     /// `Arc` by `PolicyEngine`).
     policies: StdRwLock<PolicySet>,
-    /// `true` when the loaded set contains at least one `forbid` policy.
+    /// [`CedarEngine::policies`] restricted to effect `Forbid`.
     ///
-    /// INVARIANT: this is the only mirror of `policies`; `reload_policies`
-    /// publishes a new `forbid` before the set that contains it becomes
-    /// visible and withdraws it only after a `forbid`-free set is visible, so
-    /// a reader can never skip the deny-overrides gate for a live `forbid`.
-    has_forbid: AtomicBool,
+    /// INVARIANT: this projection and `policies` are replaced inside one write
+    /// window of `policies`, and readers take `policies` before this lock, so
+    /// no reader can pair a full set with a gate set from another generation.
+    /// That is what lets the gate decide emptiness from the locked snapshot
+    /// itself, with no flag that a reload could lag behind.
+    forbid_policies: StdRwLock<PolicySet>,
     entities: Entities,
     /// Configured Cedar policy source. Management operations persist here so a
     /// restart observes the same rules; only directory sources are mutable.
@@ -236,11 +304,11 @@ impl CedarEngine {
             );
         }
 
-        let has_forbid = policy_set_has_forbid(&policies);
+        let forbid_policies = forbid_only_policies(&policies);
 
         Ok(Self {
             authorizer: Authorizer::new(),
-            has_forbid: AtomicBool::new(has_forbid),
+            forbid_policies: StdRwLock::new(forbid_policies),
             policies: StdRwLock::new(policies),
             entities,
             policy_path: path.to_path_buf(),
@@ -275,20 +343,56 @@ impl CedarEngine {
         let response = self
             .authorizer
             .is_authorized(&request, &policies, &self.entities);
-        Ok(response.decision() == Decision::Allow)
+        if response.decision() != Decision::Allow {
+            return Ok(false);
+        }
+
+        // INVARIANT (deny-overrides): an `Allow` is reported only when no
+        // `forbid` failed to evaluate. A `forbid` whose `when`/`unless` clause
+        // errors would otherwise be dropped by the authorizer and let the
+        // `permit` win, which is the one direction deny-overrides must never
+        // take. Errors raised by `permit`s keep their legacy behavior
+        // (ignored), so this only tightens the answer for forbid-origin
+        // failures.
+        if response.diagnostics().errors().next().is_some() {
+            let forbids = self
+                .forbid_policies
+                .read()
+                .map_err(|_| anyhow::anyhow!("Cedar forbid set lock is poisoned"))?;
+            let forbid_ids = forbid_policy_ids(&forbids);
+            if response
+                .diagnostics()
+                .errors()
+                .any(|err| is_forbid_error(err, &forbid_ids))
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
-    /// `true` when the loaded set contains at least one `forbid` policy.
+    /// `true` when the deny-overrides gate has at least one `forbid` to apply.
+    ///
+    /// This is a snapshot of the gate set, so the answer is the one the next
+    /// [`CedarEngine::forbid_denies`] call would start from; it is not used to
+    /// decide anything on its own.
     pub fn has_forbid(&self) -> bool {
-        self.has_forbid.load(Ordering::SeqCst)
+        self.forbid_policies
+            .read()
+            .map(|forbids| !forbids.is_empty())
+            .unwrap_or(false)
     }
 
-    /// `true` when a `forbid` in the loaded set matches this request.
+    /// `true` when a `forbid` in the gate set matches this request.
     ///
     /// INVARIANT: this is deny-overrides — the answer can only take an allow
     /// away, and any failure to establish it is reported as `Err`, which
-    /// `PolicyEngine::decide` turns into a deny. Deployments whose set has no
-    /// `forbid` short-circuit here, so their RBAC fast path is unchanged.
+    /// `PolicyEngine::decide` turns into a deny. The gate evaluates the
+    /// `forbid`-only projection, so a `permit` error can never deny, and the
+    /// `context` is reduced to what Cedar can represent (see
+    /// [`cedar_context_value`]) before conversion. An empty projection answers
+    /// `Ok(false)` without building a request, so the RBAC fast path is
+    /// unchanged for deployments without `forbid`.
     #[instrument(skip(self, context))]
     pub fn forbid_denies(
         &self,
@@ -297,7 +401,11 @@ impl CedarEngine {
         resource: &str,
         context: &Value,
     ) -> Result<bool> {
-        if !self.has_forbid() {
+        let forbids = self
+            .forbid_policies
+            .read()
+            .map_err(|_| anyhow::anyhow!("Cedar forbid set lock is poisoned"))?;
+        if forbids.is_empty() {
             return Ok(false);
         }
 
@@ -308,7 +416,10 @@ impl CedarEngine {
         // declares a fixed action set while callers such as the event router
         // use actions outside it (`auto_respond`), so a schema-bound context
         // would turn a legitimate request into an evaluation error.
-        let context_entity = Context::from_json_value(context.clone(), None)?;
+        let normalized = cedar_context_value(context).ok_or_else(|| {
+            anyhow::anyhow!("the Cedar forbid gate needs a representable context")
+        })?;
+        let context_entity = Context::from_json_value(normalized, None)?;
         let request = CedarRequest::new(
             principal_uid,
             action_uid,
@@ -317,22 +428,18 @@ impl CedarEngine {
             None,
         )?;
 
-        let policies = self
-            .policies
-            .read()
-            .map_err(|_| anyhow::anyhow!("Cedar policy set lock is poisoned"))?;
         let response = self
             .authorizer
-            .is_authorized(&request, &policies, &self.entities);
+            .is_authorized(&request, &forbids, &self.entities);
         if response.decision() != Decision::Deny {
             return Ok(false);
         }
 
         let diagnostics = response.diagnostics();
         // A `Deny` with a non-empty reason names the matched `forbid`s; a
-        // `Deny` with an empty reason is only the implicit deny that the ABAC
-        // path already handles. Evaluation errors mean the gate could not be
-        // established, so they fail closed.
+        // `Deny` with an empty reason is only the implicit deny of a set that
+        // matched nothing. Evaluation errors can only come from this
+        // `forbid`-only set, so they fail closed too.
         Ok(diagnostics.reason().next().is_some() || diagnostics.errors().next().is_some())
     }
 
@@ -417,23 +524,23 @@ impl CedarEngine {
     fn reload_policies(&self) -> Result<()> {
         let (policies, _entities) = load_from_directory(&self.policy_path)?;
         self.validate_against_deployed_schema(&policies)?;
-        let has_forbid = policy_set_has_forbid(&policies);
+        let forbid_policies = forbid_only_policies(&policies);
+        // INVARIANT: both snapshots are swapped while `policies`' write lock is
+        // held, and every reader takes `policies` before `forbid_policies`
+        // (writer and readers share that order, so the pair cannot deadlock).
+        // A reader therefore never pairs a full set with a gate set from
+        // another generation, and a `forbid` that just appeared is live for
+        // the very next request.
         let mut guard = self
             .policies
             .write()
             .map_err(|_| anyhow::anyhow!("Cedar policy set lock is poisoned"))?;
-        // INVARIANT: publish the new `forbid` flag before the set that carries
-        // it is visible, and withdraw it only after a `forbid`-free set is
-        // visible. A concurrent reader may then run the gate against a set
-        // that no longer has a matching `forbid` (harmless, it evaluates the
-        // real set) but never skips it for one that does.
-        if has_forbid {
-            self.has_forbid.store(true, Ordering::SeqCst);
-        }
+        let mut forbid_guard = self
+            .forbid_policies
+            .write()
+            .map_err(|_| anyhow::anyhow!("Cedar forbid set lock is poisoned"))?;
         *guard = policies;
-        if !has_forbid {
-            self.has_forbid.store(false, Ordering::SeqCst);
-        }
+        *forbid_guard = forbid_policies;
         Ok(())
     }
 
@@ -1555,22 +1662,197 @@ permit (principal == jarvis::Principal::"\\u{62}", action, resource);
         Ok(())
     }
 
-    /// The deny-overrides flag must track every load path, including a reload
-    /// that adds or removes the only `forbid`.
+    /// Cedar has no float and no null. The gate keeps every representable
+    /// value and drops exactly the unrepresentable ones, so the shape Cedar
+    /// sees is a strict subset of the caller's context.
+    #[test]
+    fn cedar_context_drops_only_floats_and_nulls() {
+        let normalized = cedar_context_value(&json!({
+            "integer": 1,
+            "truthy": true,
+            "text": "x",
+            "list": [1, 2.5, null, "y"],
+            "nested": {"keep": 2, "drop": 3.5, "nil": null},
+            "drop": 0.87,
+            "nil": null,
+        }))
+        .expect("a record is representable");
+
+        assert_eq!(
+            normalized,
+            json!({
+                "integer": 1,
+                "truthy": true,
+                "text": "x",
+                "list": [1, "y"],
+                "nested": {"keep": 2},
+            })
+        );
+        assert!(cedar_context_value(&json!(0.87)).is_none());
+        assert!(cedar_context_value(&json!(null)).is_none());
+    }
+
+    /// The event router sends `score: f32` (and optional nulls) with
+    /// `auto_respond`. A live `forbid` must not turn that into an evaluation
+    /// error that stops event delivery: the gate drops the values Cedar cannot
+    /// represent and the unrelated `forbid` simply does not match.
+    #[tokio::test]
+    async fn forbid_gate_accepts_float_and_null_context() -> Result<()> {
+        let forbid = forbid_policy("tool:blocked.only");
+        let (engine, root) = engine_with_cedar(
+            "forbid-float",
+            &[
+                ("policies.cedar", ADMIN_POLICY),
+                ("forbid_blocked.cedar", forbid.as_str()),
+            ],
+        )
+        .await?;
+        let context = json!({
+            "memories": [{"score": 0.87, "label": "recent"}],
+            "tool": "event.auto_respond",
+            "optional": null,
+        });
+
+        let outcome = engine
+            .check_with_reason("jarvis", "auto_respond", "event:state_changed", &context)
+            .await;
+        assert!(
+            outcome.allowed,
+            "a float must not deny the event auto-response path"
+        );
+        assert_eq!(outcome.reason, "allowed");
+        assert!(!engine.cedar_engine.forbid_denies(
+            "jarvis",
+            "auto_respond",
+            "event:state_changed",
+            &context
+        )?);
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    /// A `forbid` that reads an attribute the gate had to drop cannot be
+    /// established, so it fails closed instead of silently not matching.
+    #[tokio::test]
+    async fn forbid_gate_fails_closed_when_a_forbid_needs_a_dropped_float() -> Result<()> {
+        let forbid = "forbid (principal, action, resource) when { context.score > 0 };";
+        let (engine, root) = engine_with_cedar(
+            "forbid-float-ref",
+            &[
+                ("policies.cedar", ADMIN_POLICY),
+                ("forbid_score.cedar", forbid),
+            ],
+        )
+        .await?;
+        let context = json!({"score": 0.87});
+
+        let outcome = engine
+            .check_with_reason("jarvis", "execute", "tool:filesystem.read", &context)
+            .await;
+        assert!(
+            !outcome.allowed,
+            "an unestablished forbid must deny the Casbin allow"
+        );
+        assert_eq!(outcome.reason, "cedar_forbid_denied");
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    /// The gate evaluates the `forbid`-only projection, so a broken `permit`
+    /// condition cannot be mistaken for a deny.
+    #[tokio::test]
+    async fn unrelated_permit_error_does_not_reach_the_gate() -> Result<()> {
+        let broken_permit = "permit (principal, action, resource) when { context.absent == 1 };";
+        let forbid = forbid_policy("tool:blocked.only");
+        let (engine, root) = engine_with_cedar(
+            "permit-error",
+            &[
+                ("policies.cedar", ADMIN_POLICY),
+                ("permit_broken.cedar", broken_permit),
+                ("forbid_blocked.cedar", forbid.as_str()),
+            ],
+        )
+        .await?;
+
+        let outcome = engine
+            .check_with_reason("jarvis", "execute", "tool:filesystem.read", &json!({}))
+            .await;
+        assert!(
+            outcome.allowed,
+            "a permit evaluation error is not a forbid match"
+        );
+        assert_eq!(outcome.reason, "allowed");
+        assert!(!engine.cedar_engine.forbid_denies(
+            "jarvis",
+            "execute",
+            "tool:filesystem.read",
+            &json!({})
+        )?);
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    /// Deny-overrides on the ABAC path: when a `forbid` condition errors, the
+    /// authorizer reports `Allow` (the permit matched) plus an error that
+    /// `diagnostics().errors()` would otherwise be ignored for. That error is
+    /// forbid-origin, so the request must be denied.
+    #[tokio::test]
+    async fn abac_denies_when_a_forbid_condition_errors() -> Result<()> {
+        let stranger_permit =
+            r#"permit (principal == jarvis::Principal::"stranger", action, resource);"#;
+        let broken_forbid = "forbid (principal, action, resource) when { context.absent == 1 };";
+
+        // Control: with the broken `forbid` absent, the permit alone allows.
+        let control_dir = temp_dir("abac-forbid-error-control");
+        fs::write(control_dir.join("policies.cedar"), stranger_permit)?;
+        let control = CedarEngine::new(&config_for(&control_dir)).await?;
+        assert!(control.is_authorized(
+            "stranger",
+            "execute",
+            "tool:filesystem.read",
+            &json!({})
+        )?);
+        fs::remove_dir_all(&control_dir)?;
+
+        let dir = temp_dir("abac-forbid-error");
+        fs::write(dir.join("policies.cedar"), stranger_permit)?;
+        fs::write(dir.join("forbid_broken.cedar"), broken_forbid)?;
+        let engine = CedarEngine::new(&config_for(&dir)).await?;
+        assert!(
+            !engine.is_authorized("stranger", "execute", "tool:filesystem.read", &json!({}))?,
+            "a forbid that fails to evaluate must still override the permit"
+        );
+
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// The deny-overrides gate must track every load path: a reload that adds
+    /// the only `forbid` must arm it, and a reload that removes it must return
+    /// the engine to the fast path.
     #[tokio::test]
     async fn forbid_flag_tracks_reloads() -> Result<()> {
         let dir = temp_dir("forbid-flag");
         fs::write(dir.join("policies.cedar"), ADMIN_POLICY)?;
         let engine = CedarEngine::new(&config_for(&dir)).await?;
         assert!(!engine.has_forbid());
+        assert!(!engine.forbid_denies("jarvis", "read", "tool:blocked.only", &json!({}))?);
 
         fs::write(dir.join("forbid.cedar"), forbid_policy("tool:blocked.only"))?;
         engine.reload_policies()?;
         assert!(engine.has_forbid());
+        assert!(engine.forbid_denies("jarvis", "read", "tool:blocked.only", &json!({}))?);
 
         fs::remove_file(dir.join("forbid.cedar"))?;
         engine.reload_policies()?;
         assert!(!engine.has_forbid());
+        assert!(
+            !engine.forbid_denies("jarvis", "read", "tool:blocked.only", &json!({}))?,
+            "removing the only forbid must restore the fast path"
+        );
 
         fs::remove_dir_all(&dir)?;
         Ok(())

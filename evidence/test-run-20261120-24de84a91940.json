@@ -1,6 +1,6 @@
 {
   "spec_hash": "sha256:24de84a91940de0bc8743d87d2a7a19f5210dabc97cd315886c331a767ad5e22",
-  "timestamp": "2026-11-20T18:51:12+09:00",
+  "timestamp": "2026-12-12T17:26:23+09:00",
   "environment": {
     "os": "Kubuntu 2026.04 LTS (local, x86_64)",
     "runtime": "cargo test -p jarvis-policy --lib",
@@ -10,10 +10,10 @@
     }
   },
   "results": {
-    "passed": 233,
+    "passed": 238,
     "failed": 0,
     "skipped": 0,
-    "duration_ms": 100,
+    "duration_ms": 5270,
     "coverage": {},
     "mutation_score": 0
   },
@@ -193,5 +193,5 @@
     "independent_execution": false
   },
   "conformance": "tailored",
-  "notes": "jarvis-policy lib テスト 233 件の実測結果。REQ-15（コミット中発動時は 200/Approved だが実行は再判定で fail-closed）と TC-K5 を追加。REQ-7 をキュー枯渇の 503 挙動へ同期（ストア層 request() は Denied 互換、try_request() は ApprovalError::QueueFull、HTTP は 503）。REQ-12/13/14 と R-9 を追加し、approve/deny を admin トークンのみで許可し api トークン単独の自己承認を拒否する契約を検証。A-M18 (TC-K4) は poison / persist 失敗 / remains activated エラー伝播でカバー済み。カバレッジとミューテーションスコアは未測定 (0 は未測定を示す)。契約 step の BareJson / 415 / 413 / 400 / no-leak / error_kind=invalid_input / field=body を実測で確認済み（JSON 拒否は空本文で返し、rejection 文と入力本文バイトは応答・ログへ出さず、ログは DEBUG の固定語彙のみ）。 実測: 410 Gone / APPROVAL_EXPIRED_BODY / HEALTH_OK_BODY / HEALTH_KILL_SWITCH_BODY / HEALTH_NO_POLICY_BODY / HEALTH_OPENCODE_UNAVAILABLE_BODY / HEALTH_STORE_UNAVAILABLE_BODY / HEALTH_NO_UPSTREAM_BODY / fail closed を契約キーワードとして充足。"
+  "notes": "jarvis-policy lib テスト 238 件の実測結果。REQ-15（コミット中発動時は 200/Approved だが実行は再判定で fail-closed）と TC-K5 を追加。REQ-7 をキュー枯渇の 503 挙動へ同期（ストア層 request() は Denied 互換、try_request() は ApprovalError::QueueFull、HTTP は 503）。REQ-12/13/14 と R-9 を追加し、approve/deny を admin トークンのみで許可し api トークン単独の自己承認を拒否する契約を検証。A-M18 (TC-K4) は poison / persist 失敗 / remains activated エラー伝播でカバー済み。カバレッジとミューテーションスコアは未測定 (0 は未測定を示す)。契約 step の BareJson / 415 / 413 / 400 / no-leak / error_kind=invalid_input / field=body を実測で確認済み（JSON 拒否は空本文で返し、rejection 文と入力本文バイトは応答・ログへ出さず、ログは DEBUG の固定語彙のみ）。 実測: 410 Gone / APPROVAL_EXPIRED_BODY / HEALTH_OK_BODY / HEALTH_KILL_SWITCH_BODY / HEALTH_NO_POLICY_BODY / HEALTH_OPENCODE_UNAVAILABLE_BODY / HEALTH_STORE_UNAVAILABLE_BODY / HEALTH_NO_UPSTREAM_BODY / fail closed を契約キーワードとして充足。 Issue #4: EntityId verbatim 化・forbid ゲート（deny-overrides）・reason 語彙 cedar_forbid_denied 追加。"
 }

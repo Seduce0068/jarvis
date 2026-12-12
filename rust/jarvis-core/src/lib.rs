@@ -384,7 +384,9 @@ pub struct PolicyCheckRequest {
 pub struct PolicyCheckResponse {
     pub allowed: bool,
     /// Fixed, non-sensitive decision reason (e.g. `allowed`, `kill_switch`,
-    /// `rbac_denied`, `cedar_denied`, `evaluation_error`).
+    /// `rbac_denied`, `cedar_denied`, `cedar_forbid_denied`,
+    /// `evaluation_error`). `cedar_forbid_denied` means a Cedar `forbid`
+    /// overrode the RBAC grant (deny-overrides).
     ///
     /// `#[serde(default)]` keeps deserialization backward compatible with
     /// payloads written before this field existed, and serde ignores unknown
