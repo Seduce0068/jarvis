@@ -3,12 +3,14 @@
 use anyhow::{Context as AnyhowContext, Result};
 use casbin::{CoreApi, DefaultModel, Enforcer, FileAdapter, MgmtApi};
 use cedar_policy::{
-    Authorizer, Context, Decision, Entities, Policy, PolicyId, PolicySet, Request as CedarRequest,
-    Schema, ValidationMode, Validator,
+    Authorizer, Context, Decision, Effect, Entities, EntityId, EntityTypeName, EntityUid, Policy,
+    PolicyId, PolicySet, Request as CedarRequest, Schema, ValidationMode, Validator,
 };
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock as StdRwLock;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, RwLock as StdRwLock};
 use tokio::sync::RwLock;
 use tracing::instrument;
 
@@ -103,12 +105,58 @@ fn schema_path_for(policy_path: &Path) -> Option<PathBuf> {
 // timestamps are still RFC 3339 strings.
 pub use jarvis_core::approval::{ApprovalDecision, ApprovalRequest};
 
+/// INVARIANT: the runtime entity type names are fixed, so they are parsed once
+/// instead of being rebuilt (and re-parsed) from the caller's strings.
+static PRINCIPAL_ENTITY_TYPE: LazyLock<EntityTypeName> = LazyLock::new(|| {
+    EntityTypeName::from_str("jarvis::Principal")
+        .expect("INVARIANT: jarvis::Principal is a normalized Cedar entity type name")
+});
+static ACTION_ENTITY_TYPE: LazyLock<EntityTypeName> = LazyLock::new(|| {
+    EntityTypeName::from_str("jarvis::Action")
+        .expect("INVARIANT: jarvis::Action is a normalized Cedar entity type name")
+});
+static RESOURCE_ENTITY_TYPE: LazyLock<EntityTypeName> = LazyLock::new(|| {
+    EntityTypeName::from_str("jarvis::Resource")
+        .expect("INVARIANT: jarvis::Resource is a normalized Cedar entity type name")
+});
+
+/// INVARIANT: the caller-supplied string becomes the `EntityId` verbatim, so
+/// quotes, backslashes and escape-like sequences are data, never Cedar syntax.
+fn entity_uid(type_name: &EntityTypeName, id: &str) -> EntityUid {
+    EntityUid::from_type_name_and_id(type_name.clone(), EntityId::new(id))
+}
+
+fn request_entity_uids(
+    principal: &str,
+    action: &str,
+    resource: &str,
+) -> (EntityUid, EntityUid, EntityUid) {
+    (
+        entity_uid(&PRINCIPAL_ENTITY_TYPE, principal),
+        entity_uid(&ACTION_ENTITY_TYPE, action),
+        entity_uid(&RESOURCE_ENTITY_TYPE, resource),
+    )
+}
+
+fn policy_set_has_forbid(policies: &PolicySet) -> bool {
+    policies
+        .policies()
+        .any(|policy| policy.effect() == Effect::Forbid)
+}
+
 pub struct CedarEngine {
     authorizer: Authorizer,
     /// Interior mutability lets the administrative add/remove API refresh the
     /// in-memory snapshot without `&mut self` (the engine is shared behind
     /// `Arc` by `PolicyEngine`).
     policies: StdRwLock<PolicySet>,
+    /// `true` when the loaded set contains at least one `forbid` policy.
+    ///
+    /// INVARIANT: this is the only mirror of `policies`; `reload_policies`
+    /// publishes a new `forbid` before the set that contains it becomes
+    /// visible and withdraws it only after a `forbid`-free set is visible, so
+    /// a reader can never skip the deny-overrides gate for a live `forbid`.
+    has_forbid: AtomicBool,
     entities: Entities,
     /// Configured Cedar policy source. Management operations persist here so a
     /// restart observes the same rules; only directory sources are mutable.
@@ -188,8 +236,11 @@ impl CedarEngine {
             );
         }
 
+        let has_forbid = policy_set_has_forbid(&policies);
+
         Ok(Self {
             authorizer: Authorizer::new(),
+            has_forbid: AtomicBool::new(has_forbid),
             policies: StdRwLock::new(policies),
             entities,
             policy_path: path.to_path_buf(),
@@ -205,40 +256,9 @@ impl CedarEngine {
         resource: &str,
         context: &Value,
     ) -> Result<bool> {
-        // Simplified Cedar request - using string-based entity UIDs
-        let principal_uid = format!("jarvis::Principal::\"{}\"", principal).parse()?;
-        let action_uid = format!("jarvis::Action::\"{}\"", action).parse()?;
-        let resource_uid = format!("jarvis::Resource::\"{}\"", resource).parse()?;
-
-        // The gateway builds a fixed four-field context from server-controlled
-        // attributes. When a schema is deployed, require the context to conform
-        // to the declared shape of this action: a missing or misspelled field,
-        // an extra caller-supplied field, a wrong type, or an undeclared action
-        // is rejected (fail-closed deny). This is an intentional compatibility
-        // change for callers that previously sent `{}` or arbitrary keys.
-        // `CedarRequest::new` stays schema-less (5th argument `None`), so only
-        // the context is checked here; installations without a schema keep the
-        // legacy unvalidated-context behavior.
-        let context_entity = {
-            let schema = self
-                .schema
-                .read()
-                .map_err(|_| anyhow::anyhow!("Cedar schema lock is poisoned"))?;
-            let schema_ref: Option<&Schema> = (*schema).as_ref();
-            // Only installations with a deployed schema opt into this strict
-            // context contract; without one the legacy unvalidated-context
-            // behavior is preserved. Run the explicit JSON type check before
-            // Cedar's lenient conversion so a wrong-typed attribute (e.g. the
-            // string `"false"` for `requires_approval`) fails closed instead
-            // of being coerced into a valid-looking value.
-            if schema_ref.is_some() {
-                validate_runtime_context_json_types(context)?;
-            }
-            Context::from_json_value(
-                context.clone(),
-                schema_ref.map(|schema| (schema, &action_uid)),
-            )?
-        };
+        let (principal_uid, action_uid, resource_uid) =
+            request_entity_uids(principal, action, resource);
+        let context_entity = self.runtime_context(&action_uid, context)?;
 
         let request = CedarRequest::new(
             principal_uid,
@@ -256,6 +276,92 @@ impl CedarEngine {
             .authorizer
             .is_authorized(&request, &policies, &self.entities);
         Ok(response.decision() == Decision::Allow)
+    }
+
+    /// `true` when the loaded set contains at least one `forbid` policy.
+    pub fn has_forbid(&self) -> bool {
+        self.has_forbid.load(Ordering::SeqCst)
+    }
+
+    /// `true` when a `forbid` in the loaded set matches this request.
+    ///
+    /// INVARIANT: this is deny-overrides — the answer can only take an allow
+    /// away, and any failure to establish it is reported as `Err`, which
+    /// `PolicyEngine::decide` turns into a deny. Deployments whose set has no
+    /// `forbid` short-circuit here, so their RBAC fast path is unchanged.
+    #[instrument(skip(self, context))]
+    pub fn forbid_denies(
+        &self,
+        principal: &str,
+        action: &str,
+        resource: &str,
+        context: &Value,
+    ) -> Result<bool> {
+        if !self.has_forbid() {
+            return Ok(false);
+        }
+
+        let (principal_uid, action_uid, resource_uid) =
+            request_entity_uids(principal, action, resource);
+
+        // INVARIANT: the gate is schema-independent. The deployed schema
+        // declares a fixed action set while callers such as the event router
+        // use actions outside it (`auto_respond`), so a schema-bound context
+        // would turn a legitimate request into an evaluation error.
+        let context_entity = Context::from_json_value(context.clone(), None)?;
+        let request = CedarRequest::new(
+            principal_uid,
+            action_uid,
+            resource_uid,
+            context_entity,
+            None,
+        )?;
+
+        let policies = self
+            .policies
+            .read()
+            .map_err(|_| anyhow::anyhow!("Cedar policy set lock is poisoned"))?;
+        let response = self
+            .authorizer
+            .is_authorized(&request, &policies, &self.entities);
+        if response.decision() != Decision::Deny {
+            return Ok(false);
+        }
+
+        let diagnostics = response.diagnostics();
+        // A `Deny` with a non-empty reason names the matched `forbid`s; a
+        // `Deny` with an empty reason is only the implicit deny that the ABAC
+        // path already handles. Evaluation errors mean the gate could not be
+        // established, so they fail closed.
+        Ok(diagnostics.reason().next().is_some() || diagnostics.errors().next().is_some())
+    }
+
+    fn runtime_context(&self, action_uid: &EntityUid, context: &Value) -> Result<Context> {
+        let schema = self
+            .schema
+            .read()
+            .map_err(|_| anyhow::anyhow!("Cedar schema lock is poisoned"))?;
+        let schema_ref: Option<&Schema> = (*schema).as_ref();
+
+        // The gateway builds a fixed four-field context from server-controlled
+        // attributes. When a schema is deployed, require the context to conform
+        // to the declared shape of this action: a missing or misspelled field,
+        // an extra caller-supplied field, a wrong type, or an undeclared action
+        // is rejected (fail-closed deny). This is an intentional compatibility
+        // change for callers that previously sent `{}` or arbitrary keys.
+        // `CedarRequest::new` stays schema-less (5th argument `None`), so only
+        // the context is checked here; installations without a schema keep the
+        // legacy unvalidated-context behavior. Run the explicit JSON type check
+        // before Cedar's lenient conversion so a wrong-typed attribute (e.g.
+        // the string `"false"` for `requires_approval`) fails closed instead of
+        // being coerced into a valid-looking value.
+        if schema_ref.is_some() {
+            validate_runtime_context_json_types(context)?;
+        }
+        Ok(Context::from_json_value(
+            context.clone(),
+            schema_ref.map(|schema| (schema, action_uid)),
+        )?)
     }
 
     /// Management ids become file names, so only a conservative ASCII charset
@@ -311,11 +417,23 @@ impl CedarEngine {
     fn reload_policies(&self) -> Result<()> {
         let (policies, _entities) = load_from_directory(&self.policy_path)?;
         self.validate_against_deployed_schema(&policies)?;
+        let has_forbid = policy_set_has_forbid(&policies);
         let mut guard = self
             .policies
             .write()
             .map_err(|_| anyhow::anyhow!("Cedar policy set lock is poisoned"))?;
+        // INVARIANT: publish the new `forbid` flag before the set that carries
+        // it is visible, and withdraw it only after a `forbid`-free set is
+        // visible. A concurrent reader may then run the gate against a set
+        // that no longer has a matching `forbid` (harmless, it evaluates the
+        // real set) but never skips it for one that does.
+        if has_forbid {
+            self.has_forbid.store(true, Ordering::SeqCst);
+        }
         *guard = policies;
+        if !has_forbid {
+            self.has_forbid.store(false, Ordering::SeqCst);
+        }
         Ok(())
     }
 
@@ -1203,6 +1321,258 @@ mod tests {
         );
 
         fs::remove_dir_all(model.parent().expect("temp dir"))?;
+        Ok(())
+    }
+
+    /// Strings supplied by the caller are entity ids, never Cedar syntax: a
+    /// `"` in the principal, action or resource must still match a permit that
+    /// names the same id.
+    #[tokio::test]
+    async fn entity_ids_accept_quotes_in_every_component() -> Result<()> {
+        let dir = temp_dir("uid-quotes");
+        fs::write(
+            dir.join("policies.cedar"),
+            r#"permit (
+    principal == jarvis::Principal::"weird\"principal",
+    action == jarvis::Action::"exe\"cute",
+    resource == jarvis::Resource::"tool:quote\"d"
+);
+"#,
+        )?;
+
+        let engine = CedarEngine::new(&config_for(&dir)).await?;
+        assert!(engine.is_authorized(
+            r#"weird"principal"#,
+            r#"exe"cute"#,
+            r#"tool:quote"d"#,
+            &json!({}),
+        )?);
+        // The quote is part of the id, so the truncated form is a different
+        // entity and must not match.
+        assert!(!engine.is_authorized("weird", "execute", r#"tool:quote"d"#, &json!({}))?);
+
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// Backslashes and `\u{...}`-shaped text are data too: they must denote the
+    /// same entity id as the raw string, not be decoded as escapes.
+    #[tokio::test]
+    async fn entity_ids_treat_escape_sequences_as_data() -> Result<()> {
+        let dir = temp_dir("uid-escapes");
+        fs::write(
+            dir.join("policies.cedar"),
+            r#"permit (principal == jarvis::Principal::"back\\slash", action, resource);
+permit (principal == jarvis::Principal::"\\u{62}", action, resource);
+"#,
+        )?;
+
+        let engine = CedarEngine::new(&config_for(&dir)).await?;
+        assert!(engine.is_authorized(r"back\slash", "execute", "tool:demo", &json!({}))?);
+        assert!(engine.is_authorized(r"\u{62}", "execute", "tool:demo", &json!({}))?);
+        // Neither the decoded nor the unescaped form is the same entity.
+        assert!(!engine.is_authorized("b", "execute", "tool:demo", &json!({}))?);
+        assert!(!engine.is_authorized("backslash", "execute", "tool:demo", &json!({}))?);
+
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    fn forbid_policy(resource_id: &str) -> String {
+        format!(
+            "forbid (principal, action, resource) when {{ resource == jarvis::Resource::\"{resource_id}\" }};"
+        )
+    }
+
+    /// Engine backed by the shipped Casbin model/policy (so the RBAC fast path
+    /// grants `jarvis` the agent tools) and a caller-supplied Cedar directory.
+    async fn engine_with_cedar(
+        label: &str,
+        cedar_sources: &[(&str, &str)],
+    ) -> Result<(crate::PolicyEngine, PathBuf)> {
+        let (model, policy) = casbin_files(label);
+        let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../infra/config/policy");
+        fs::copy(shipped.join("casbin_policy.csv"), &policy)?;
+        let root = model.parent().expect("temp dir").to_path_buf();
+        let cedar_dir = root.join("cedar");
+        fs::create_dir_all(&cedar_dir)?;
+        for (name, text) in cedar_sources {
+            fs::write(cedar_dir.join(name), text)?;
+        }
+        let config = crate::config::PolicyConfig {
+            cedar_policy_dir: path_string(&cedar_dir),
+            casbin_model_path: path_string(&model),
+            casbin_policy_path: path_string(&policy),
+            kill_switch_admin_token: "test-admin-token".into(),
+            ..Default::default()
+        };
+        Ok((crate::PolicyEngine::new(config).await?, root))
+    }
+
+    /// A Cedar `forbid` is deny-overrides: it must override the Casbin allow
+    /// that the fast path would otherwise return.
+    #[tokio::test]
+    async fn cedar_forbid_overrides_casbin_allow() -> Result<()> {
+        let forbid = forbid_policy("tool:filesystem.read");
+        let (engine, root) = engine_with_cedar(
+            "forbid-override",
+            &[
+                ("policies.cedar", ADMIN_POLICY),
+                ("forbid_read.cedar", forbid.as_str()),
+            ],
+        )
+        .await?;
+        let context = json!({});
+
+        assert!(
+            !engine
+                .is_allowed("jarvis", "execute", "tool:filesystem.read", &context)
+                .await?
+        );
+        let outcome = engine
+            .check_with_reason("jarvis", "execute", "tool:filesystem.read", &context)
+            .await;
+        assert!(!outcome.allowed);
+        assert_eq!(outcome.reason, "cedar_forbid_denied");
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    /// A `forbid` that does not match the request only produces the implicit
+    /// deny of the ABAC path, so the Casbin allow must survive it.
+    #[tokio::test]
+    async fn cedar_forbid_leaves_unmatched_casbin_allow_alone() -> Result<()> {
+        let forbid = forbid_policy("tool:blocked.only");
+        let (engine, root) = engine_with_cedar(
+            "forbid-unmatched",
+            &[
+                ("policies.cedar", ADMIN_POLICY),
+                ("forbid_blocked.cedar", forbid.as_str()),
+            ],
+        )
+        .await?;
+        let context = json!({});
+
+        assert!(
+            engine
+                .is_allowed("jarvis", "execute", "tool:filesystem.read", &context)
+                .await?
+        );
+        let outcome = engine
+            .check_with_reason("jarvis", "execute", "tool:filesystem.read", &context)
+            .await;
+        assert!(outcome.allowed);
+        assert_eq!(outcome.reason, "allowed");
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    /// With no `forbid` in the loaded set the gate is skipped entirely, so the
+    /// RBAC fast path keeps its original behavior and latency.
+    #[tokio::test]
+    async fn casbin_allow_is_unchanged_without_any_forbid() -> Result<()> {
+        let (engine, root) =
+            engine_with_cedar("no-forbid", &[("policies.cedar", ADMIN_POLICY)]).await?;
+        let context = json!({});
+
+        assert!(
+            engine
+                .is_allowed("jarvis", "execute", "tool:filesystem.read", &context)
+                .await?
+        );
+        let outcome = engine
+            .check_with_reason("jarvis", "execute", "tool:filesystem.read", &context)
+            .await;
+        assert!(outcome.allowed);
+        assert_eq!(outcome.reason, "allowed");
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    /// The gate is schema-independent: the event router's `auto_respond` is
+    /// not a declared action, and a schema-bound context would turn its
+    /// Casbin allow into an evaluation error.
+    #[tokio::test]
+    async fn forbid_gate_does_not_reject_actions_outside_the_schema() -> Result<()> {
+        let forbid = forbid_policy("tool:blocked.only");
+        let (engine, root) = engine_with_cedar(
+            "forbid-schema-auto-respond",
+            &[
+                ("policies.cedar", ADMIN_POLICY),
+                ("forbid_blocked.cedar", forbid.as_str()),
+                (
+                    CEDAR_SCHEMA_FILE,
+                    include_str!("../../../infra/config/policy/cedar_schema.cedarschema"),
+                ),
+            ],
+        )
+        .await?;
+
+        let outcome = engine
+            .check_with_reason("jarvis", "auto_respond", "event:state_changed", &json!({}))
+            .await;
+        assert!(
+            outcome.allowed,
+            "the event auto-response path must not be denied by the forbid gate"
+        );
+        assert_eq!(outcome.reason, "allowed");
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    /// An unestablished gate is a deny, never an allow: the RBAC grant cannot
+    /// be trusted when the `forbid` check itself fails.
+    #[tokio::test]
+    async fn forbid_gate_fails_closed_on_evaluation_error() -> Result<()> {
+        let forbid = forbid_policy("tool:blocked.only");
+        let (engine, root) = engine_with_cedar(
+            "forbid-error",
+            &[
+                ("policies.cedar", ADMIN_POLICY),
+                ("forbid_blocked.cedar", forbid.as_str()),
+            ],
+        )
+        .await?;
+        // A JSON array cannot become a Cedar context.
+        let context = json!(["not", "a", "record"]);
+
+        assert!(
+            !engine
+                .is_allowed("jarvis", "execute", "tool:filesystem.read", &context)
+                .await?
+        );
+        let outcome = engine
+            .check_with_reason("jarvis", "execute", "tool:filesystem.read", &context)
+            .await;
+        assert!(!outcome.allowed);
+        assert_eq!(outcome.reason, "evaluation_error");
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    /// The deny-overrides flag must track every load path, including a reload
+    /// that adds or removes the only `forbid`.
+    #[tokio::test]
+    async fn forbid_flag_tracks_reloads() -> Result<()> {
+        let dir = temp_dir("forbid-flag");
+        fs::write(dir.join("policies.cedar"), ADMIN_POLICY)?;
+        let engine = CedarEngine::new(&config_for(&dir)).await?;
+        assert!(!engine.has_forbid());
+
+        fs::write(dir.join("forbid.cedar"), forbid_policy("tool:blocked.only"))?;
+        engine.reload_policies()?;
+        assert!(engine.has_forbid());
+
+        fs::remove_file(dir.join("forbid.cedar"))?;
+        engine.reload_policies()?;
+        assert!(!engine.has_forbid());
+
+        fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }

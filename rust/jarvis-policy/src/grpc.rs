@@ -459,16 +459,12 @@ mod tests {
         assert!(!rbac_denied.allowed);
         assert_eq!(rbac_denied.reason, "rbac_denied");
 
-        // A quoted principal cannot be parsed as a Cedar entity UID. The RPC
-        // still succeeds so the caller can see the fixed `evaluation_error`
-        // reason instead of an internal status carrying the parse error.
+        // A context that is not a JSON record cannot become a Cedar context.
+        // The RPC still succeeds so the caller can see the fixed
+        // `evaluation_error` reason instead of an internal status carrying the
+        // parse error.
         let failed = service
-            .check(Request::new(CheckRequest {
-                principal: "bad\"principal".into(),
-                action: "execute".into(),
-                resource: "tool:filesystem.read".into(),
-                context: "{}".into(),
-            }))
+            .check(check_request_for("tool:no.such.tool", "[]"))
             .await
             .expect("evaluation failure is returned in the response")
             .into_inner();
@@ -478,7 +474,12 @@ mod tests {
         for reason in [&allowed.reason, &rbac_denied.reason, &failed.reason] {
             assert!(matches!(
                 reason.as_str(),
-                "allowed" | "kill_switch" | "rbac_denied" | "cedar_denied" | "evaluation_error"
+                "allowed"
+                    | "kill_switch"
+                    | "rbac_denied"
+                    | "cedar_denied"
+                    | "cedar_forbid_denied"
+                    | "evaluation_error"
             ));
             assert!(!reason.contains("tool:"));
         }

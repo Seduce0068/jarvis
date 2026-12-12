@@ -13,6 +13,7 @@ pub mod policy;
 pub use client::{CheckOutcome, PolicyClient};
 pub use persistence::PgApprovalPersistence;
 
+use crate::http::check_reasons;
 use anyhow::Result;
 use std::sync::Arc;
 
@@ -133,7 +134,11 @@ impl PolicyEngine {
         self.config.require_approval_api_token
     }
 
-    /// Check if action is allowed (async, with Casbin fast path)
+    /// Check if action is allowed.
+    ///
+    /// INVARIANT: `decide` is the only evaluation ladder; this is its boolean
+    /// view. `check_with_reason` is the classified view of the same ladder, so
+    /// the HTTP and gRPC transports cannot disagree with in-process callers.
     pub async fn is_allowed(
         &self,
         principal: &str,
@@ -141,23 +146,88 @@ impl PolicyEngine {
         resource: &str,
         context: &serde_json::Value,
     ) -> Result<bool> {
+        Ok(self
+            .decide(principal, action, resource, context)
+            .await?
+            .allowed)
+    }
+
+    /// Authorization ladder: kill switch, Casbin RBAC, Cedar `forbid` gate,
+    /// Cedar ABAC. Deny-overrides and fail-closed.
+    ///
+    /// A Casbin allow is provisional: when the loaded Cedar set contains at
+    /// least one `forbid`, the request is re-evaluated against the full set and
+    /// a matched `forbid` denies it. A policy set without any `forbid` skips
+    /// the gate entirely, so the RBAC fast path is unchanged for the default
+    /// deployment. Casbin and ABAC failures surface as `Err` (the transports
+    /// turn them into a deny with a fixed reason); a failure of the `forbid`
+    /// gate itself is already a deny here.
+    pub(crate) async fn decide(
+        &self,
+        principal: &str,
+        action: &str,
+        resource: &str,
+        context: &serde_json::Value,
+    ) -> Result<http::CheckOutcome> {
         if self.kill_switch.is_activated() {
             tracing::warn!("Kill switch activated - denying all actions");
-            return Ok(false);
+            return Ok(http::CheckOutcome {
+                allowed: false,
+                reason: check_reasons::KILL_SWITCH,
+            });
         }
 
-        // Fast path: Casbin for simple RBAC
         if self
             .casbin_enforcer
             .enforce(principal, action, resource)
             .await?
         {
-            return Ok(true);
+            return match self
+                .cedar_engine
+                .forbid_denies(principal, action, resource, context)
+            {
+                Ok(false) => Ok(http::CheckOutcome {
+                    allowed: true,
+                    reason: check_reasons::ALLOWED,
+                }),
+                Ok(true) => Ok(http::CheckOutcome {
+                    allowed: false,
+                    reason: check_reasons::DENIED_BY_CEDAR_FORBID,
+                }),
+                // INVARIANT: an unestablished `forbid` gate is a deny. The
+                // RBAC grant cannot be trusted without it, so the error is
+                // absorbed here instead of propagating as a non-deny.
+                Err(_) => {
+                    tracing::warn!("Cedar forbid check failed; denying (fail-closed)");
+                    Ok(http::CheckOutcome {
+                        allowed: false,
+                        reason: check_reasons::EVALUATION_ERROR,
+                    })
+                }
+            };
         }
 
-        // Deep path: Cedar for ABAC with context
-        self.cedar_engine
-            .is_authorized(principal, action, resource, context)
+        if self
+            .cedar_engine
+            .is_authorized(principal, action, resource, context)?
+        {
+            return Ok(http::CheckOutcome {
+                allowed: true,
+                reason: check_reasons::ALLOWED,
+            });
+        }
+
+        // The RBAC layer did not grant the request. If the Cedar source has no
+        // policies, ABAC cannot add an allow either, so the denial is
+        // attributed to RBAC; otherwise the deep path actively denied.
+        Ok(http::CheckOutcome {
+            allowed: false,
+            reason: if http::cedar_policy_source_present(&self.config.cedar_policy_dir) {
+                check_reasons::CEDAR_DENIED
+            } else {
+                check_reasons::RBAC_DENIED
+            },
+        })
     }
 
     /// Request approval for sensitive action (async, may wait for user)
