@@ -272,6 +272,8 @@ fn install_opencode(args: &Args) -> Result<()> {
     let installer = scratch.path().join("install.sh");
     download_installer(&installer)?;
     verify_installer(&installer)?;
+    // INVARIANT: bash is resolved through PATH because Termux has no
+    // /bin/bash; the verified installer is the only argument handed to it.
     let status = Command::new("bash")
         .arg(&installer)
         .status()
@@ -324,8 +326,9 @@ fn download_installer(installer: &Path) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
 
     // INVARIANT: the destination is created exclusively inside the 0o700
-    // scratch directory before curl runs, so a pre-planted symlink or file
-    // cannot redirect the download and no other user can write the target.
+    // scratch directory before curl runs, so another user cannot pre-plant a
+    // file or symlink there and cannot write the target. The same UID and root
+    // are outside this boundary: OS permissions remain the final control.
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -340,9 +343,10 @@ fn download_installer(installer: &Path) -> Result<()> {
             "--proto",
             "=https",
             "--tlsv1.2",
-            "https://opencode.ai/v2/install",
-            "--output",
+            "--max-filesize",
         ])
+        .arg(OPENCODE_INSTALLER_MAX_BYTES.to_string())
+        .args(["https://opencode.ai/v2/install", "--output"])
         .arg(installer)
         .status()
         .context("download OpenCode installer")?;
@@ -355,28 +359,42 @@ fn verify_installer(installer: &Path) -> Result<()> {
     if !metadata.is_file() {
         bail!("downloaded OpenCode installer is not a regular file");
     }
+    // INVARIANT: curl also caps the transfer; this check keeps a locally
+    // modified or truncated file from reaching the hash stage.
     if metadata.len() > OPENCODE_INSTALLER_MAX_BYTES {
         bail!("downloaded OpenCode installer is larger than the accepted limit");
     }
     let expected = expected_installer_sha256();
+    validate_pin(&expected)?;
+    // INVARIANT: a mismatch reports neither the expected nor the observed
+    // digest, and bash is reached only after this function returns Ok.
+    if !pin_matches(&expected, &sha256_file(installer)?) {
+        bail!(
+            "downloaded OpenCode installer does not match the pinned checksum; set {} to the digest printed by `curl -fsSL https://opencode.ai/v2/install | sha256sum`",
+            OPENCODE_INSTALLER_SHA256_ENV
+        );
+    }
+    Ok(())
+}
+
+fn validate_pin(expected: &str) -> Result<()> {
     if expected.is_empty() {
         bail!("no OpenCode installer checksum is configured; refusing to execute it");
     }
     if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         bail!("the configured OpenCode installer checksum is not a SHA-256 hex digest");
     }
-    // INVARIANT: a mismatch reports neither the expected nor the observed
-    // digest, and bash is reached only after this function returns Ok.
-    if sha256_file(installer)? != expected {
-        bail!("downloaded OpenCode installer does not match the pinned checksum");
-    }
     Ok(())
+}
+
+fn pin_matches(expected: &str, actual: &str) -> bool {
+    expected.eq_ignore_ascii_case(actual)
 }
 
 fn expected_installer_sha256() -> String {
     match env::var(OPENCODE_INSTALLER_SHA256_ENV) {
-        Ok(value) if !value.trim().is_empty() => value.trim().to_ascii_lowercase(),
-        _ => OPENCODE_INSTALLER_SHA256.to_ascii_lowercase(),
+        Ok(value) if !value.trim().is_empty() => value.trim().to_string(),
+        _ => OPENCODE_INSTALLER_SHA256.to_string(),
     }
 }
 
@@ -498,6 +516,7 @@ fn executable_on_path(command: &str) -> bool {
         .any(|directory| is_executable_file(&directory.join(command)))
 }
 
+/// Linux/Termux 専用: 他の OS はビルド対象外として扱う。
 #[cfg(unix)]
 fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -505,11 +524,6 @@ fn is_executable_file(path: &Path) -> bool {
     fs::metadata(path)
         .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
         .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn is_executable_file(path: &Path) -> bool {
-    path.is_file()
 }
 
 fn is_termux() -> bool {
@@ -543,4 +557,54 @@ fn report_rish(dry_run: bool) -> Result<()> {
         eprintln!("WARNING: rish not found; copy it to ~/bin/rish and chmod 700 it.");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pin_matches, validate_pin};
+
+    fn hex(seed: &str, length: usize) -> String {
+        seed.repeat(length)
+    }
+
+    #[test]
+    fn empty_pin_fails_closed() {
+        assert!(validate_pin("").is_err());
+    }
+
+    #[test]
+    fn short_pin_is_rejected() {
+        assert!(validate_pin(&hex("a", 63)).is_err());
+    }
+
+    #[test]
+    fn overlong_pin_is_rejected() {
+        assert!(validate_pin(&hex("a", 65)).is_err());
+    }
+
+    #[test]
+    fn non_hex_pin_is_rejected() {
+        assert!(validate_pin(&hex("g", 64)).is_err());
+    }
+
+    #[test]
+    fn lowercase_and_uppercase_hex_are_accepted() {
+        assert!(validate_pin(&hex("a", 64)).is_ok());
+        assert!(validate_pin(&hex("A", 64)).is_ok());
+    }
+
+    #[test]
+    fn pin_match_ignores_ascii_case() {
+        assert!(pin_matches(&hex("ab", 32), &hex("AB", 32)));
+    }
+
+    #[test]
+    fn differing_pin_is_rejected() {
+        assert!(!pin_matches(&hex("a", 64), &hex("b", 64)));
+    }
+
+    #[test]
+    fn truncated_digest_is_rejected() {
+        assert!(!pin_matches(&hex("a", 64), &hex("a", 63)));
+    }
 }

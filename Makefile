@@ -34,11 +34,12 @@ help: ## ヘルプ表示
 # 意図的な変更として記録し、各メタブロックの pin と同時に見直す（ローカルの
 # インストール／キャッシュ上の解決版は 0.36.0）。
 # 補足: ローカルの `make ci-local` / `make safety-test` は test-rust-scripts 経由で
-# rust-script --test を実行する（backup/deploy/restore・1 件でも失敗すれば非ゼロ）。
+# rust-script --test を実行する（backup/deploy/restore/bootstrap・1 件でも失敗すれば非ゼロ）。
 # 一方 CI ランナーには rust-script が未導入で本体バージョンの pin も未確定のため、
 # ci.yml の extra_gates には追加しない（スコープ外）。
 # bootstrap は取得した OpenCode インストーラの SHA-256 を検証するため `sha2` を
-# 直接依存に持つ（`rust/Cargo.lock` の解決版 0.10.9 に exact pin）。
+# 直接依存に持つ。rust-script は lock を使わないため、`=0.10.9` の exact 要件で
+# 固定する（`rust/Cargo.lock` の解決版とは独立）。
 # 更新時はこのコメントと各スクリプトのメタブロックを同時に見直すこと。
 
 bootstrap-server: ## サーバー(Linux/VPS)をブートストラップ
@@ -224,10 +225,11 @@ lint: ## Rust script の整形・起動確認
 	@rust-script scripts/utils/phone-status-json.rs --help >/dev/null
 	@rust-script config/shell-locale.rs >/dev/null
 
-test-rust-scripts: ## rust-script 単体テスト（backup/deploy/restore・失敗時は非ゼロ終了）
+test-rust-scripts: ## rust-script 単体テスト（backup/deploy/restore/bootstrap・失敗時は非ゼロ終了）
 	@rust-script --test rust/scripts/backup.rs
 	@rust-script --test rust/scripts/deploy.rs
 	@rust-script --test rust/scripts/restore.rs
+	@rust-script --test scripts/bootstrap/bootstrap.rs
 
 test: ## Rust workspace と rust-script のテスト
 	@cd rust && cargo test --workspace --locked
