@@ -1,6 +1,6 @@
 {
   "spec_hash": "sha256:4eb0d21232f593f6d6206b32be1c6b7675a90ee5e0aebd447482046fb75c9211",
-  "timestamp": "2026-11-20T18:51:12+09:00",
+  "timestamp": "2026-12-12T17:36:00+09:00",
   "environment": {
     "os": "Kubuntu 2026.04 LTS (local, x86_64)",
     "runtime": "cargo test -p jarvis-context --lib --offline",
@@ -13,7 +13,7 @@
     "passed": 204,
     "failed": 0,
     "skipped": 0,
-    "duration_ms": 50,
+    "duration_ms": 400,
     "coverage": {},
     "mutation_score": 0
   },
