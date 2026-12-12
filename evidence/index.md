@@ -12,9 +12,9 @@ JSON はテキスト形式のため、リンク先として記載しています
   225 passed / 0 failed。
 - [mcp-gateway の実行ログ][run-mcp]
   — [test-mcp-gateway.md](../specs/test-mcp-gateway.md) の実測結果。
-  168 passed / 0 failed / 1 skipped。
+  188 passed / 0 failed / 1 skipped。
 - [context の実行ログ][run-context]
-  — [test-context.md](../specs/test-context.md) の実測結果。194 passed / 0 failed。
+  — [test-context.md](../specs/test-context.md) の実測結果。204 passed / 0 failed。
 - [backup の実行ログ][run-backup]
   — [test-backup.md](../specs/test-backup.md) の実測結果。43 passed / 0 failed。
 - [event の実行ログ][run-event]
