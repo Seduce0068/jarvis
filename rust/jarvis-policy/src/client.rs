@@ -50,6 +50,7 @@ fn classify_reason(reason: &str) -> &'static str {
         check_reasons::KILL_SWITCH => check_reasons::KILL_SWITCH,
         check_reasons::RBAC_DENIED => check_reasons::RBAC_DENIED,
         check_reasons::CEDAR_DENIED => check_reasons::CEDAR_DENIED,
+        check_reasons::DENIED_BY_CEDAR_FORBID => check_reasons::DENIED_BY_CEDAR_FORBID,
         check_reasons::EVALUATION_ERROR => check_reasons::EVALUATION_ERROR,
         _ => UNKNOWN_REASON,
     }

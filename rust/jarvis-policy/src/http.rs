@@ -92,6 +92,7 @@ pub(crate) mod check_reasons {
     pub const KILL_SWITCH: &str = "kill_switch";
     pub const RBAC_DENIED: &str = "rbac_denied";
     pub const CEDAR_DENIED: &str = "cedar_denied";
+    pub const DENIED_BY_CEDAR_FORBID: &str = "cedar_forbid_denied";
     pub const EVALUATION_ERROR: &str = "evaluation_error";
 }
 
@@ -116,7 +117,7 @@ struct CheckResponse {
 /// `policy::CedarEngine::new` (`*.cedar` files in a directory, or a single
 /// policy file), so the label matches what the engine loaded. Filesystem
 /// errors are treated as "no Cedar source" and both outcomes remain deny.
-fn cedar_policy_source_present(configured: &str) -> bool {
+pub(crate) fn cedar_policy_source_present(configured: &str) -> bool {
     let path = std::path::Path::new(configured);
     if path.is_dir() {
         std::fs::read_dir(path).ok().is_some_and(|entries| {
@@ -492,13 +493,13 @@ async fn check(
 /// 公開シグネチャを変えずに区別を追加するため、このヘルパーは HTTP モジュール内
 /// に置き、`request_approval` 自体は gRPC/既存クライアント互換のまま維持する。
 impl PolicyEngine {
-    /// Reason-aware evaluation shared by the HTTP and gRPC check handlers.
+    /// Reason-aware view of [`PolicyEngine::decide`], shared by the HTTP and
+    /// gRPC check handlers.
     ///
-    /// This mirrors `PolicyEngine::is_allowed` layer for layer (kill switch,
-    /// Casbin RBAC, then Cedar ABAC) so the allow/deny decision is unchanged;
-    /// it only classifies the outcome. Evaluation failures stay fail-closed
-    /// and are reported with a fixed reason instead of leaking an internal
-    /// error string to the caller.
+    /// INVARIANT: the allow/deny decision is the ladder's, never this
+    /// function's; only an `Err` classification is added here. Evaluation
+    /// failures stay fail-closed and are reported with a fixed reason instead
+    /// of leaking an internal error string to the caller.
     pub(crate) async fn check_with_reason(
         &self,
         principal: &str,
@@ -506,52 +507,8 @@ impl PolicyEngine {
         resource: &str,
         context: &serde_json::Value,
     ) -> CheckOutcome {
-        if self.kill_switch.is_activated() {
-            return CheckOutcome {
-                allowed: false,
-                reason: check_reasons::KILL_SWITCH,
-            };
-        }
-
-        let rbac_allowed = match self
-            .casbin_enforcer
-            .enforce(principal, action, resource)
-            .await
-        {
-            Ok(allowed) => allowed,
-            Err(_) => {
-                return CheckOutcome {
-                    allowed: false,
-                    reason: check_reasons::EVALUATION_ERROR,
-                };
-            }
-        };
-        if rbac_allowed {
-            return CheckOutcome {
-                allowed: true,
-                reason: check_reasons::ALLOWED,
-            };
-        }
-
-        match self
-            .cedar_engine
-            .is_authorized(principal, action, resource, context)
-        {
-            Ok(true) => CheckOutcome {
-                allowed: true,
-                reason: check_reasons::ALLOWED,
-            },
-            // The RBAC layer did not grant the request. If the Cedar source
-            // has no policies, ABAC cannot add an allow either, so the denial
-            // is attributed to RBAC; otherwise the deep path actively denied.
-            Ok(false) => CheckOutcome {
-                allowed: false,
-                reason: if cedar_policy_source_present(&self.config.cedar_policy_dir) {
-                    check_reasons::CEDAR_DENIED
-                } else {
-                    check_reasons::RBAC_DENIED
-                },
-            },
+        match self.decide(principal, action, resource, context).await {
+            Ok(outcome) => outcome,
             Err(_) => CheckOutcome {
                 allowed: false,
                 reason: check_reasons::EVALUATION_ERROR,
@@ -1186,9 +1143,22 @@ mod tests {
         assert_eq!(rbac_denied["allowed"], false);
         assert_eq!(rbac_denied["reason"], "rbac_denied");
 
-        // A principal containing a quote cannot be parsed as a Cedar entity
-        // UID: evaluation fails and the reason stays a fixed literal.
-        let failed = check_body(&client, &base, "bad\"principal", "tool:filesystem.read").await;
+        // A context that is not a JSON record cannot become a Cedar context:
+        // evaluation fails and the reason stays a fixed literal.
+        let failed: Value = client
+            .post(format!("{base}/v1/check"))
+            .json(&json!({
+                "principal": "jarvis",
+                "action": "execute",
+                "resource": "tool:no.such.tool",
+                "context": [],
+            }))
+            .send()
+            .await
+            .expect("check request runs")
+            .json()
+            .await
+            .expect("check response is JSON");
         assert_eq!(failed["allowed"], false);
         assert_eq!(failed["reason"], "evaluation_error");
 
@@ -1196,7 +1166,12 @@ mod tests {
             let reason = body["reason"].as_str().expect("string reason");
             assert!(matches!(
                 reason,
-                "allowed" | "kill_switch" | "rbac_denied" | "cedar_denied" | "evaluation_error"
+                "allowed"
+                    | "kill_switch"
+                    | "rbac_denied"
+                    | "cedar_denied"
+                    | "cedar_forbid_denied"
+                    | "evaluation_error"
             ));
             assert!(!reason.contains("jarvis"));
             assert!(!reason.contains("tool:"));
