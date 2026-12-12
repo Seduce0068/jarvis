@@ -64,7 +64,20 @@ impl McpGateway {
     ) -> Result<Self> {
         let allowlist = Arc::new(allowlist::AllowList::new(&config).await?);
         let sandbox = Arc::new(sandbox::Sandbox::new(&config).await?);
-        let gateway = Arc::new(gateway::Gateway::new(allowlist.clone(), sandbox.clone()).await?);
+        // Runtime `RegisterMcpServer` is deny-by-default and, when enabled,
+        // restricted to the configured absolute-path allowlist (Issue #5).
+        let registration_policy = gateway::RuntimeRegistrationPolicy::new(
+            config.allow_runtime_registration,
+            &config.allowed_mcp_binaries,
+        );
+        let gateway = Arc::new(
+            gateway::Gateway::new_with_registration_policy(
+                allowlist.clone(),
+                sandbox.clone(),
+                registration_policy,
+            )
+            .await?,
+        );
         // Forward the configured approval API token so policy's
         // require_approval_api_token check does not fail closed.
         let approval = Arc::new(approval::ApprovalClient::new_with_token(
@@ -83,7 +96,13 @@ impl McpGateway {
     }
 
     pub async fn serve_grpc(&self, addr: std::net::SocketAddr) -> Result<()> {
-        grpc::serve(self.clone(), addr, self.config.admin_token.clone()).await
+        grpc::serve(
+            self.clone(),
+            addr,
+            self.config.client_token.clone(),
+            self.config.admin_token.clone(),
+        )
+        .await
     }
 
     pub async fn serve_http(&self, addr: std::net::SocketAddr) -> Result<()> {
@@ -244,8 +263,23 @@ impl McpGateway {
         self.gateway.execute(tool, args).await
     }
 
+    /// Runtime registration (`RegisterMcpServer`). Disabled by default and
+    /// restricted to the configured binary allowlist when enabled.
     pub async fn register_mcp_server(&self, name: &str, command: Vec<String>) -> Result<()> {
         self.gateway.register_mcp_server(name, command).await
+    }
+
+    /// Startup registration for an operator-configured upstream
+    /// (`config.upstreams`). Trusted path: no runtime binary allowlist and the
+    /// historical replace-by-name semantics apply.
+    pub async fn register_configured_upstream(
+        &self,
+        name: &str,
+        command: Vec<String>,
+    ) -> Result<()> {
+        self.gateway
+            .register_configured_upstream(name, command)
+            .await
     }
 
     /// Tools the given principal may call, as declared by the allowlist.
@@ -259,8 +293,8 @@ impl McpGateway {
     }
 
     /// Test helper: connect an already-built transport as `name`, mirroring
-    /// [`gateway::Gateway::register_transport`] (which the child-process
-    /// path drives through `register_mcp_server`).
+    /// [`gateway::Gateway::register_transport`] (the startup-equivalent path
+    /// the child-process registrations use).
     #[cfg(test)]
     pub(crate) async fn register_transport<T, E, A>(&self, name: &str, transport: T) -> Result<()>
     where

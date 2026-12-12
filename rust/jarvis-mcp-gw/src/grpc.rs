@@ -77,7 +77,20 @@ fn grpc_status_for(error: &anyhow::Error) -> Status {
 
 pub struct GrpcMcpGatewayService {
     gateway: McpGateway,
+    /// Data-plane credential for `ExecuteTool`. Unset falls back to
+    /// [`Self::admin_token`] for legacy deployments; the fallback is one-way.
+    client_token: Option<String>,
+    /// Administrative credential for `RegisterMcpServer` only. Unset keeps
+    /// that RPC fail-closed.
     admin_token: Option<String>,
+}
+
+impl GrpcMcpGatewayService {
+    /// Effective data-plane credential: client token, else the legacy admin
+    /// token fallback. Never the reverse.
+    fn data_plane_token(&self) -> Option<&str> {
+        self.client_token.as_deref().or(self.admin_token.as_deref())
+    }
 }
 
 /// Fixed-size digest comparison for the gRPC token gate.
@@ -154,7 +167,7 @@ impl McpGatewayService for GrpcMcpGatewayService {
         &self,
         request: Request<ExecuteToolRequest>,
     ) -> Result<Response<ExecuteToolResponse>, Status> {
-        authorize_grpc(&request, self.admin_token.as_deref(), false)?;
+        authorize_grpc(&request, self.data_plane_token(), false)?;
         let req = request.into_inner();
         let args: serde_json::Value =
             serde_json::from_str(&req.args).map_err(invalid_args_json_status)?;
@@ -184,10 +197,12 @@ impl McpGatewayService for GrpcMcpGatewayService {
 pub async fn serve(
     gateway: McpGateway,
     addr: std::net::SocketAddr,
+    client_token: Option<String>,
     admin_token: Option<String>,
 ) -> anyhow::Result<()> {
     let service = GrpcMcpGatewayService {
         gateway,
+        client_token,
         admin_token,
     };
     tonic::transport::Server::builder()
@@ -242,12 +257,57 @@ requires_approval = false
             .expect("gateway starts");
         GrpcMcpGatewayService {
             gateway,
+            client_token: None,
             admin_token,
         }
     }
 
     async fn test_service(label: &str) -> GrpcMcpGatewayService {
         test_service_with_token(label, None).await
+    }
+
+    /// Service with split client/admin credentials, backed by an allowlist
+    /// that grants `filesystem.read` to the shipped-policy principal.
+    async fn test_service_with_split_tokens(
+        label: &str,
+        client_token: Option<&str>,
+        admin_token: Option<&str>,
+    ) -> GrpcMcpGatewayService {
+        let dir = std::env::temp_dir().join(format!("jarvis-mcp-gw-grpc-{label}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .expect("create temp dir");
+        let allowlist = dir.join("mcp_allowlist.toml");
+        tokio::fs::write(
+            &allowlist,
+            r#"
+principals = ["opencode"]
+
+[[tools]]
+name = "filesystem.read"
+description = "Read tool"
+allowed_principals = ["opencode"]
+max_args_size = 1048576
+timeout_ms = 5000
+requires_approval = false
+"#,
+        )
+        .await
+        .expect("write allowlist");
+        let config = crate::config::McpGatewayConfig {
+            allowlist_path: allowlist.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let policy = crate::testing::shipped_policy_client(label).await;
+        let gateway = crate::McpGateway::new(config, Arc::new(policy))
+            .await
+            .expect("gateway starts");
+        GrpcMcpGatewayService {
+            gateway,
+            client_token: client_token.map(str::to_owned),
+            admin_token: admin_token.map(str::to_owned),
+        }
     }
 
     fn request_with_token<T>(payload: T, token: Option<&str>) -> Request<T> {
@@ -396,6 +456,137 @@ requires_approval = false
         // shared `safe_client_error_text` helper verbatim.
         assert_eq!(status.code(), Code::InvalidArgument);
         assert_eq!(status.message(), "MCP server command must not be empty");
+    }
+
+    /// Issue #5 acceptance (1): the client credential works on the data plane
+    /// and is refused by the management RPC; only the admin credential passes
+    /// `RegisterMcpServer`.
+    #[tokio::test]
+    async fn client_token_authorizes_execute_tool_but_not_register_mcp_server() {
+        let service = test_service_with_split_tokens(
+            "split-tokens",
+            Some("client-secret"),
+            Some("admin-secret"),
+        )
+        .await;
+
+        let (client_side, server_side) = tokio::io::duplex(8192);
+        tokio::spawn(crate::testing::run_mock_mcp_server(
+            server_side,
+            "filesystem.read",
+            false,
+        ));
+        service
+            .gateway
+            .register_transport("mock", client_side)
+            .await
+            .expect("mock server registers");
+
+        let response = service
+            .execute_tool(request_with_token(
+                ExecuteToolRequest {
+                    tool: "filesystem.read".into(),
+                    args: r#"{"path":"/tmp/example"}"#.into(),
+                    principal: "opencode".into(),
+                },
+                Some("client-secret"),
+            ))
+            .await
+            .expect("the client token authorizes ExecuteTool");
+        assert!(
+            response.get_ref().result.contains("pong"),
+            "tool result: {}",
+            response.get_ref().result
+        );
+
+        // Once a dedicated client token exists, the admin secret is not a
+        // data-plane credential.
+        let status = service
+            .execute_tool(request_with_token(
+                ExecuteToolRequest {
+                    tool: "filesystem.read".into(),
+                    args: r#"{"path":"/tmp/example"}"#.into(),
+                    principal: "opencode".into(),
+                },
+                Some("admin-secret"),
+            ))
+            .await
+            .expect_err("the admin token must not authorize the data plane");
+        assert_eq!(status.code(), Code::Unauthenticated);
+
+        // The client credential must never reach RegisterMcpServer.
+        let status = service
+            .register_mcp_server(request_with_token(
+                RegisterMcpRequest {
+                    name: "probe".into(),
+                    command: vec!["/bin/true".into()],
+                },
+                Some("client-secret"),
+            ))
+            .await
+            .expect_err("a client token must not authorize RegisterMcpServer");
+        assert_eq!(status.code(), Code::Unauthenticated);
+
+        // The admin token passes the gate and then hits the runtime
+        // registration policy (disabled by default), which is a typed client
+        // error: reaching InvalidArgument proves authorization succeeded.
+        let status = service
+            .register_mcp_server(request_with_token(
+                RegisterMcpRequest {
+                    name: "probe".into(),
+                    command: vec!["/bin/true".into()],
+                },
+                Some("admin-secret"),
+            ))
+            .await
+            .expect_err("runtime registration is disabled by default");
+        assert_eq!(status.code(), Code::InvalidArgument);
+    }
+
+    /// Issue #5: a legacy deployment with only an admin token keeps a usable
+    /// data plane through the one-way fallback.
+    #[tokio::test]
+    async fn client_token_falls_back_to_admin_token_when_client_is_unset() {
+        let service =
+            test_service_with_split_tokens("fallback-tokens", None, Some("legacy-admin")).await;
+
+        let (client_side, server_side) = tokio::io::duplex(8192);
+        tokio::spawn(crate::testing::run_mock_mcp_server(
+            server_side,
+            "filesystem.read",
+            false,
+        ));
+        service
+            .gateway
+            .register_transport("mock", client_side)
+            .await
+            .expect("mock server registers");
+
+        let response = service
+            .execute_tool(request_with_token(
+                ExecuteToolRequest {
+                    tool: "filesystem.read".into(),
+                    args: r#"{"path":"/tmp/example"}"#.into(),
+                    principal: "opencode".into(),
+                },
+                Some("legacy-admin"),
+            ))
+            .await
+            .expect("the legacy admin token is used for the data plane");
+        assert!(response.get_ref().result.contains("pong"));
+
+        let status = service
+            .execute_tool(request_with_token(
+                ExecuteToolRequest {
+                    tool: "filesystem.read".into(),
+                    args: "{}".into(),
+                    principal: "opencode".into(),
+                },
+                Some("wrong-token"),
+            ))
+            .await
+            .expect_err("a wrong token is still rejected");
+        assert_eq!(status.code(), Code::Unauthenticated);
     }
 
     /// Malformed `args` must be reported as `INVALID_ARGUMENT` instead of
@@ -710,6 +901,7 @@ requires_approval = false
 
         let service = GrpcMcpGatewayService {
             gateway,
+            client_token: None,
             admin_token: None,
         };
 
@@ -834,6 +1026,7 @@ requires_approval = false
             .expect("gateway starts");
         GrpcMcpGatewayService {
             gateway,
+            client_token: None,
             admin_token: None,
         }
     }
