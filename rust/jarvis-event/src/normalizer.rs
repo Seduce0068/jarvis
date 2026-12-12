@@ -1557,9 +1557,9 @@ mod tests {
 
     /// Independent oracle for the signing contract:
     /// `HMAC-SHA256(secret, "{timestamp}.{delivery}.{body}")`.
-    fn sign(secret: &str, timestamp: impl std::fmt::Display, delivery: &str, body: &str) -> String {
+    fn sign(key: &str, timestamp: impl std::fmt::Display, delivery: &str, body: &str) -> String {
         let mut mac =
-            Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+            Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("HMAC accepts any key length");
         mac.update(format!("{timestamp}.{delivery}.{body}").as_bytes());
         format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
     }
