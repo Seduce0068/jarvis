@@ -1,6 +1,6 @@
 //! Context building core
 
-use crate::config::validation::validate_embedding;
+use crate::config::validation::{MAX_QUERY_BYTES, validate_embedding};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use jarvis_core::{MemoryEntry, UnifiedEvent};
@@ -1238,20 +1238,26 @@ impl Builder {
         // consistent across both memory paths.
         let now = Utc::now();
 
-        // 1. Search relevant memories
-        let query = format!("{} {}", event.event_type, event.payload);
+        // 1. Redact before anything derived from the payload leaves the
+        // process (issue #7: the embedding request used to carry the raw
+        // payload). The masked value is reused for the context body, so the
+        // two paths cannot diverge.
+        let (masked_payload, query) =
+            mask_event_payload(self.pii_filter.as_ref(), &event.event_type, &event.payload)?;
+
+        // 2. Search relevant memories with the masked, byte-bounded query
         let memories = self.search_memory_at(&query, 10, now).await?;
 
-        // 2. Get recent conversation history
+        // 3. Get recent conversation history
         let recent = self.get_recent_memories_at(20, now).await?;
 
-        // 3. Build context object
+        // 4. Build context object
         let context = serde_json::json!({
             "event": {
                 "id": event.id,
                 "source": event.source,
                 "type": event.event_type,
-                "payload": event.payload,
+                "payload": masked_payload,
                 "timestamp": event.timestamp,
                 "correlation_id": event.correlation_id,
             },
@@ -1260,7 +1266,8 @@ impl Builder {
             "timestamp": now,
         });
 
-        // 4/5. Redact PII, then truncate to the token budget.
+        // 5/6. Redact PII again (idempotent, covers memories/recent), then
+        // truncate to the token budget.
         prepare_context(
             self.pii_filter.as_ref(),
             context,
@@ -1458,6 +1465,46 @@ fn prepare_context(
 ) -> Result<Value> {
     let context = pii_filter.filter(context)?;
     truncate_context_to_tokens(context, max_tokens)
+}
+
+/// Redact the event payload and derive the embedding query from the masked
+/// value in one step.
+///
+/// INVARIANT (issue #7): no embedding request may carry an unmasked payload.
+/// Keeping the masking and the query construction in one pure function means
+/// `build_context` cannot wire the raw payload back into `search_memory_at`,
+/// and tests can assert the exact pair that production uses.
+fn mask_event_payload(
+    pii_filter: &crate::pii::PiiFilter,
+    event_type: &str,
+    payload: &Value,
+) -> Result<(Value, String)> {
+    let masked = pii_filter.filter(payload.clone())?;
+    let query = build_embed_query(event_type, &masked);
+    Ok((masked, query))
+}
+
+/// Compose the embedding query from the event type and the already-masked
+/// payload, bounded to [`MAX_QUERY_BYTES`].
+fn build_embed_query(event_type: &str, masked_payload: &Value) -> String {
+    let joined = format!("{event_type} {masked_payload}");
+    truncate_utf8(&joined, MAX_QUERY_BYTES).to_owned()
+}
+
+/// Longest prefix of `s` that is at most `max` bytes and ends on a UTF-8
+/// character boundary.
+///
+/// Slicing at a raw byte offset can split a multi-byte character, which
+/// panics, so the end is pulled back to the previous boundary.
+fn truncate_utf8(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// Estimated UTF-8 bytes per token used by the coarse budget check below.
@@ -2221,6 +2268,220 @@ mod tests {
         assert_eq!(output["memories"], json!([]));
         assert_eq!(output["recent"], json!([]));
         assert_eq!(output["event"]["payload"]["from"], "[REDACTED]");
+    }
+
+    /// Issue #7 defect 3: the embedding query used to be built from the raw
+    /// payload, so PII reached the embedding endpoint before redaction ran.
+    /// `mask_event_payload` is the exact production path; the query it returns
+    /// must already be redacted and must never exceed the query byte budget.
+    #[test]
+    fn build_embed_query_masks_pii_before_embedding() {
+        let email = "alice@example.com";
+        let payload = json!({
+            "from": email,
+            "subject": "hello",
+            "body": {"note": "call 090-1234-5678"},
+        });
+
+        let (masked, query) =
+            mask_event_payload(&email_filter(), "email.received", &payload).expect("mask");
+
+        assert!(!query.contains(email), "email reached the query: {query}");
+        assert!(
+            query.contains("[REDACTED]"),
+            "query must show the replacement: {query}"
+        );
+        assert!(
+            query.starts_with("email.received "),
+            "event type stays a query prefix: {query}"
+        );
+        assert!(query.len() <= MAX_QUERY_BYTES, "query exceeds budget");
+        assert!(
+            !serde_json::to_string(&masked)
+                .expect("serialize")
+                .contains(email),
+            "masked payload must be safe to place in the context body"
+        );
+        assert_eq!(
+            masked,
+            json!({
+                "from": "[REDACTED]",
+                "subject": "hello",
+                "body": {"note": "call 090-1234-5678"},
+            })
+        );
+    }
+
+    /// Issue #7 defect 3 (byte bound): a payload larger than the query budget
+    /// must be cut on a UTF-8 character boundary. Slicing at a raw byte offset
+    /// would panic on multi-byte text; the query must stay valid and within
+    /// [`MAX_QUERY_BYTES`].
+    #[test]
+    fn build_embed_query_truncates_at_utf8_boundary_within_max_bytes() {
+        // ~30k three-byte characters plus the JSON wrapper exceed 65_536 bytes
+        // while leaving the truncation point inside a multi-byte character for
+        // any prefix length that is not a multiple of three.
+        let payload = json!({ "text": "あ".repeat(30_000) });
+        let query = build_embed_query("event.type", &payload);
+
+        assert!(
+            query.len() <= MAX_QUERY_BYTES,
+            "query is {} bytes, budget is {MAX_QUERY_BYTES}",
+            query.len()
+        );
+        assert!(
+            MAX_QUERY_BYTES - query.len() < 3,
+            "truncation must use the available prefix: {} of {MAX_QUERY_BYTES}",
+            query.len()
+        );
+        assert!(
+            query.is_char_boundary(query.len()),
+            "truncated query must end on a character boundary"
+        );
+        assert!(
+            query.ends_with('あ'),
+            "no partial character may remain at the tail"
+        );
+
+        // Short inputs pass through byte-for-byte.
+        let short = build_embed_query("t", &json!({"a": 1}));
+        assert_eq!(short, r#"t {"a":1}"#);
+    }
+
+    /// Read one loopback HTTP request and answer with a fixed Ollama-style
+    /// embedding payload, returning the captured request body.
+    ///
+    /// Loopback only: no external embedding API is contacted, so the test runs
+    /// offline and without credentials.
+    async fn capture_embed_request(listener: tokio::net::TcpListener) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut socket, _) = listener.accept().await.expect("accept embed request");
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let (body_start, body_len) = loop {
+            let read = socket.read(&mut chunk).await.expect("read request");
+            assert!(read > 0, "embedding client closed before sending headers");
+            raw.extend_from_slice(&chunk[..read]);
+            if let Some(end) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&raw[..end]);
+                let len = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())?
+                    })
+                    .expect("embedding request carries a content-length");
+                break (end + 4, len);
+            }
+        };
+        while raw.len() < body_start + body_len {
+            let read = socket.read(&mut chunk).await.expect("read body");
+            assert!(read > 0, "embedding client closed before sending the body");
+            raw.extend_from_slice(&chunk[..read]);
+        }
+
+        let reply = r#"{"embeddings":[[0.0,0.0,0.0]]}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+            reply.len()
+        );
+        socket
+            .write_all(response.as_bytes())
+            .await
+            .expect("write embedding reply");
+
+        String::from_utf8_lossy(&raw[body_start..body_start + body_len]).into_owned()
+    }
+
+    /// Issue #7 defect 3, end-to-end: the query that actually reaches the
+    /// embedding endpoint must be masked and bounded. The builder is assembled
+    /// with a loopback embedding mock and an unreachable Qdrant (the search
+    /// fails after the embedding call), so this pins the wire request rather
+    /// than only the pure helper.
+    #[tokio::test]
+    async fn build_context_embeds_masked_query_within_budget() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback embedding mock");
+        let addr = listener.local_addr().expect("mock address");
+        let server = tokio::spawn(capture_embed_request(listener));
+
+        let config = crate::config::ContextConfig {
+            embedding_url: Some(format!("http://{addr}")),
+            embedding_dim: 3,
+            ..Default::default()
+        };
+        let mut pg = deadpool_postgres::Config::new();
+        // No credentials in the URL: the pool never connects in this test.
+        pg.url = Some("postgres://127.0.0.1:1/jarvis".into());
+        let pg_pool = Arc::new(
+            pg.create_pool(
+                Some(deadpool_postgres::Runtime::Tokio1),
+                tokio_postgres::NoTls,
+            )
+            .expect("lazy pool builds without connecting"),
+        );
+        let embedding =
+            crate::embedding::EmbeddingClient::from_config(&config).expect("embedding client");
+        let builder = Builder {
+            config,
+            pg_pool,
+            // Port 1 is never listened on: the search fails, but only after the
+            // embedding request this test captures.
+            qdrant_client: Arc::new(
+                Qdrant::from_url("http://127.0.0.1:1")
+                    .build()
+                    .expect("lazy Qdrant client"),
+            ),
+            pii_filter: Arc::new(email_filter()),
+            embedding,
+        };
+
+        let email = "alice@example.com";
+        let event = UnifiedEvent {
+            id: Uuid::new_v4(),
+            source: jarvis_core::EventSource::Manual,
+            event_type: "email.received".into(),
+            // `from` sorts (and is written) before `zz_payload`, so the
+            // replacement stays inside the retained 64 KiB prefix while the
+            // long tail is what forces truncation.
+            payload: json!({ "from": email, "zz_payload": "x".repeat(70_000) }),
+            timestamp: Utc::now(),
+            correlation_id: "issue7-correlation".into(),
+        };
+        // The Qdrant mock is deliberately absent, so the build ends in an error
+        // after the embedding call; the captured request is the evidence.
+        assert!(builder.build_context(&event).await.is_err());
+
+        // Bound the wait so a regression that skips the embedding call fails
+        // this test instead of hanging on `accept()`.
+        let body = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("embedding mock received the request")
+            .expect("embedding mock task");
+        assert!(
+            !body.contains(email),
+            "unmasked PII reached the embedding endpoint: {body}"
+        );
+        assert!(
+            body.contains("[REDACTED]"),
+            "embedding request must carry the masked payload: {body}"
+        );
+        let request: Value = serde_json::from_str(&body).expect("embedding request is JSON");
+        let input = request["input"].as_str().expect("embedding input string");
+        assert!(
+            input.len() <= MAX_QUERY_BYTES,
+            "embedding input is {} bytes, budget is {MAX_QUERY_BYTES}",
+            input.len()
+        );
+        assert!(input.starts_with("email.received "));
+        assert_eq!(
+            input.len(),
+            MAX_QUERY_BYTES,
+            "the over-budget query is cut exactly at the budget"
+        );
     }
 
     fn entry_with_expiry(expires_at: Option<DateTime<Utc>>) -> MemoryEntry {

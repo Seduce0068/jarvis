@@ -45,8 +45,13 @@ slack_token = "xox[baprs]-[0-9a-zA-Z]{10,48}"
 # Generic bearer tokens
 bearer_token = "(?i)bearer\\s+[a-zA-Z0-9_\\-]{20,}"
 
-# Private keys
-private_key = "-----BEGIN (RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----"
+# Private keys (PEM). Redact the whole block, not just the header line.
+# `(?s)` makes `.` cross newlines and `.*?` stops at the first matching END
+# line. The `$` alternative is the fail-closed fallback for a truncated block
+# whose END line is missing or cut off mid-line: the base64 body is still
+# consumed to the end of the text. Do not shorten this to a header-only
+# pattern; the key material would survive verbatim.
+private_key = "(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"
 
 # Database connection strings
 db_connection = "(?i)(postgres|mysql|mongodb)://[^\\s]+"
