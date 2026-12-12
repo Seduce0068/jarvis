@@ -6,6 +6,7 @@ use figment::{
     providers::{Env, Format, Toml},
 };
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 /// Absolute default location of the gateway TOML. The former CWD-relative
 /// `config/mcp_gateway.toml` was not found when started outside the repo root.
@@ -73,12 +74,49 @@ pub struct McpGatewayConfig {
     /// Optional token sent as X-Jarvis-Approval-Token to jarvis-policy.
     #[serde(default)]
     pub approval_api_token: Option<String>,
-    /// Shared token required by the gRPC listener. When set, every RPC must
-    /// send it in the `x-jarvis-grpc-token` metadata header. Administrative
-    /// RPCs (`RegisterMcpServer`) stay fail-closed when it is unset; data-plane
-    /// RPCs keep the legacy loopback behavior for compatibility.
+    /// Administrative token. Only the management RPC (`RegisterMcpServer`)
+    /// accepts it, and that RPC stays fail-closed while it is unset.
+    ///
+    /// It is deliberately not the data-plane credential: HTTP `/v1/execute`
+    /// and `/mcp`, and gRPC `ExecuteTool`, use
+    /// [`McpGatewayConfig::client_token`] instead. A legacy deployment that
+    /// sets only this value still reaches the data plane (with a startup
+    /// WARN) but can never be authorized on the management RPC by a client
+    /// that was only given a client credential.
     #[serde(default)]
     pub admin_token: Option<String>,
+    /// Data-plane token. Required by HTTP `/v1/execute`, `/mcp` and gRPC
+    /// `ExecuteTool` when set, and never accepted by `RegisterMcpServer`.
+    ///
+    /// Unset keeps the historical unauthenticated data plane, except that a
+    /// configured [`Self::admin_token`] is used as a fallback credential for
+    /// backwards compatibility. The fallback direction is one-way: a client
+    /// token never authorizes a management RPC.
+    #[serde(default)]
+    pub client_token: Option<String>,
+    /// Whether the runtime `RegisterMcpServer` RPC may register a new
+    /// upstream MCP server.
+    ///
+    /// Disabled by default: the RPC spawns a child process, so enabling it
+    /// turns an administrative credential into process execution. Startup
+    /// registrations from [`Self::upstreams`] are unaffected (they come from
+    /// the operator-owned config file, not from an RPC).
+    #[serde(default)]
+    pub allow_runtime_registration: bool,
+    /// Absolute-path allowlist of executables a runtime registration may
+    /// spawn, e.g. `["/usr/local/bin/mcp-fs"]`.
+    ///
+    /// Consulted only by `RegisterMcpServer`; relative entries are rejected at
+    /// startup because a relative program would be resolved through `PATH`.
+    /// An empty list denies every runtime registration even when
+    /// [`Self::allow_runtime_registration`] is enabled (fail-closed).
+    ///
+    /// The listed program is spawned with caller-supplied arguments, so list
+    /// only dedicated MCP server binaries: a general-purpose shell or
+    /// interpreter would hand back arbitrary command execution through its
+    /// arguments.
+    #[serde(default)]
+    pub allowed_mcp_binaries: Vec<String>,
     /// Principal identity used for tool calls that arrive over the MCP
     /// server endpoint (`/mcp`). Calls still pass policy and allowlist
     /// checks; the client never chooses the principal.
@@ -138,10 +176,21 @@ impl McpGatewayConfig {
         // header/metadata match the configured value on both listeners. Fail
         // closed at startup so the gateway never comes up with an effectively
         // unauthenticated admin gate.
-        config.validate_admin_token()?;
+        config.validate_security_settings()?;
+        config.warn_if_data_plane_falls_back_to_admin_token();
         config.warn_if_legacy_sandbox_settings_are_ignored();
         config.log_egress_allowlist();
         Ok(config)
+    }
+
+    /// Effective data-plane credential: [`Self::client_token`] when set, else
+    /// the legacy [`Self::admin_token`] fallback.
+    ///
+    /// The fallback exists so deployments that only ever configured an admin
+    /// token keep working; it is never used in the other direction, so a
+    /// client credential cannot authorize `RegisterMcpServer`.
+    pub fn data_plane_token(&self) -> Option<&str> {
+        self.client_token.as_deref().or(self.admin_token.as_deref())
     }
 
     /// Fail-closed startup validation of the optional admin token (R4-FIX a).
@@ -166,6 +215,81 @@ impl McpGatewayConfig {
             );
         }
         Ok(())
+    }
+
+    /// Fail-closed startup validation of the optional client token.
+    ///
+    /// Mirrors [`Self::validate_admin_token`]: a present-but-blank value would
+    /// authenticate a blank header/metadata value through the digest
+    /// comparison, so it aborts startup. The message is a fixed literal and
+    /// never interpolates the configured secret.
+    pub fn validate_client_token(&self) -> Result<()> {
+        if self
+            .client_token
+            .as_deref()
+            .is_some_and(|token| token.trim().is_empty())
+        {
+            anyhow::bail!(
+                "client_token is set but blank; set JARVIS_MCP_GW_CLIENT_TOKEN \
+                 to a non-empty secret or unset it before starting the gateway"
+            );
+        }
+        Ok(())
+    }
+
+    /// Every allowed runtime binary must be an absolute path.
+    ///
+    /// A relative entry would be resolved against `PATH`, reintroducing the
+    /// "spawn whatever the environment points at" behavior this allowlist
+    /// exists to remove, so it is rejected at startup instead of at the RPC.
+    pub fn validate_allowed_mcp_binaries(&self) -> Result<()> {
+        if self
+            .allowed_mcp_binaries
+            .iter()
+            .any(|binary| binary.trim().is_empty() || !Path::new(binary).is_absolute())
+        {
+            anyhow::bail!(
+                "allowed_mcp_binaries must contain only absolute paths; set \
+                 JARVIS_MCP_GW_ALLOWED_MCP_BINARIES to an array such as \
+                 [\"/usr/local/bin/mcp-fs\"]"
+            );
+        }
+        Ok(())
+    }
+
+    /// Full startup security validation: blank tokens, an admin/client
+    /// credential collision, and relative allowlist entries.
+    ///
+    /// Equal tokens are rejected because the whole point of the split is that
+    /// the data-plane credential must not double as an administrative one.
+    /// No configured value is ever interpolated into an error message.
+    fn validate_security_settings(&self) -> Result<()> {
+        self.validate_admin_token()?;
+        self.validate_client_token()?;
+        if let (Some(client), Some(admin)) =
+            (self.client_token.as_deref(), self.admin_token.as_deref())
+            && client == admin
+        {
+            anyhow::bail!(
+                "client_token and admin_token are identical; the data-plane \
+                 credential must differ from the administrative one"
+            );
+        }
+        self.validate_allowed_mcp_binaries()
+    }
+
+    /// Emit the legacy-fallback notice once at startup.
+    ///
+    /// Kept out of [`Self::data_plane_token`] so a per-request caller (the HTTP
+    /// middleware) does not log on every request.
+    fn warn_if_data_plane_falls_back_to_admin_token(&self) {
+        if self.client_token.is_none() && self.admin_token.is_some() {
+            tracing::warn!(
+                "JARVIS_MCP_GW_CLIENT_TOKEN is unset; the data plane falls back to \
+                 JARVIS_MCP_GW_ADMIN_TOKEN. Set a distinct client token so a \
+                 data-plane caller never holds an administrative credential."
+            );
+        }
     }
 
     /// Emit the effective egress allowlist at startup so an operator can see
@@ -278,6 +402,9 @@ impl Default for McpGatewayConfig {
             policy_http_addr: default_policy_http_addr(),
             approval_api_token: None,
             admin_token: None,
+            client_token: None,
+            allow_runtime_registration: false,
+            allowed_mcp_binaries: Vec::new(),
             mcp_principal: default_mcp_principal(),
             require_server_side_principal: true,
             upstreams: Vec::new(),
@@ -454,6 +581,123 @@ mcp_principal = "opencode"
             error.to_string().contains("admin_token is set but blank"),
             "{error}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #5: pre-split configs have no client token, runtime registration
+    /// flag or binary allowlist. They must load with the fail-closed defaults
+    /// (data plane keeps the admin-token fallback, runtime RPC disabled).
+    #[test]
+    fn legacy_config_without_split_token_settings_uses_fail_closed_defaults() {
+        let config: McpGatewayConfig =
+            toml::from_str(&config_toml("none", "{}")).expect("legacy config parses");
+        assert_eq!(config.client_token, None);
+        assert!(!config.allow_runtime_registration);
+        assert!(config.allowed_mcp_binaries.is_empty());
+        // No client token yet: the legacy admin token keeps the data plane
+        // usable. A client token, once set, wins.
+        let legacy = McpGatewayConfig {
+            admin_token: Some("legacy-admin".into()),
+            ..Default::default()
+        };
+        assert_eq!(legacy.data_plane_token(), Some("legacy-admin"));
+        let split = McpGatewayConfig {
+            client_token: Some("client-secret".into()),
+            admin_token: Some("legacy-admin".into()),
+            ..Default::default()
+        };
+        assert_eq!(split.data_plane_token(), Some("client-secret"));
+        assert_eq!(split.admin_token.as_deref(), Some("legacy-admin"));
+    }
+
+    #[test]
+    fn explicit_client_token_and_runtime_registration_keys_are_honoured() {
+        let toml = format!(
+            "{}\nclient_token = \"client-test-token\"\n\
+             allow_runtime_registration = true\n\
+             allowed_mcp_binaries = [\"/usr/local/bin/mcp-fs\", \"/usr/local/bin/mcp-git\"]\n",
+            config_toml("none", "{}")
+        );
+        let config: McpGatewayConfig = toml::from_str(&toml).expect("config parses");
+        assert_eq!(config.client_token.as_deref(), Some("client-test-token"));
+        assert!(config.allow_runtime_registration);
+        assert_eq!(
+            config.allowed_mcp_binaries,
+            vec!["/usr/local/bin/mcp-fs", "/usr/local/bin/mcp-git"]
+        );
+        assert!(config.validate_allowed_mcp_binaries().is_ok());
+    }
+
+    /// A blank client token would authenticate a blank header through the
+    /// digest comparison, so it aborts startup like a blank admin token. The
+    /// fixed message must not interpolate the value.
+    #[test]
+    fn validate_client_token_rejects_blank_and_never_echoes_value() {
+        assert!(McpGatewayConfig::default().validate_client_token().is_ok());
+        for token in ["", "   ", "\t\n", "\u{00a0}\u{00a0}"] {
+            let config = McpGatewayConfig {
+                client_token: Some(token.to_owned()),
+                ..Default::default()
+            };
+            let message = config
+                .validate_client_token()
+                .expect_err("blank client token must be rejected")
+                .to_string();
+            assert!(
+                message.contains("client_token is set but blank"),
+                "{message}"
+            );
+        }
+    }
+
+    /// The split is pointless if both sides use the same secret: a data-plane
+    /// credential would then authorize `RegisterMcpServer`. The real startup
+    /// path must reject it.
+    #[test]
+    fn load_from_path_rejects_identical_client_and_admin_tokens() {
+        let dir = std::env::temp_dir().join("jarvis-mcp-gw-config-identical-tokens");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("mcp_gateway.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "{}\nclient_token = \"same-secret\"\nadmin_token = \"same-secret\"\n",
+                config_toml("none", "{}")
+            ),
+        )
+        .expect("write config");
+        let error = McpGatewayConfig::load_from_path(path.to_str().expect("utf8 path"))
+            .expect_err("identical tokens must abort startup");
+        let message = error.to_string();
+        assert!(message.contains("must differ"), "{message}");
+        assert!(
+            !message.contains("same-secret"),
+            "secret leaked into the error: {message}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A relative allowlist entry would be resolved through `PATH`, which is
+    /// exactly what the allowlist must prevent. The real startup path rejects
+    /// it instead of deferring to the RPC.
+    #[test]
+    fn load_from_path_rejects_relative_allowed_binary() {
+        let dir = std::env::temp_dir().join("jarvis-mcp-gw-config-relative-binary");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("mcp_gateway.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "{}\nallowed_mcp_binaries = [\"mcp-fs\"]\n",
+                config_toml("none", "{}")
+            ),
+        )
+        .expect("write config");
+        let error = McpGatewayConfig::load_from_path(path.to_str().expect("utf8 path"))
+            .expect_err("relative allowlist entry must abort startup");
+        assert!(error.to_string().contains("absolute paths"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

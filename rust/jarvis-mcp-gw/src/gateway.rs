@@ -27,9 +27,17 @@
 //! widens the allowlist: the allowlist file remains the single source of
 //! truth for which tools may run at all.
 //!
-//! Startup registration from `config.upstreams` is driven by `main.rs` through
-//! [`Gateway::register_mcp_server`]. The runtime `RegisterMcpServer` gRPC RPC
-//! uses the same method, so both paths share the same discovery and routing.
+//! Registration has two entry points that share discovery and routing but not
+//! their authorization rules:
+//!
+//! - [`Gateway::register_configured_upstream`] - operator-owned
+//!   `config.upstreams`, driven by `main.rs`. The config file is trusted, so
+//!   this path keeps replacement semantics and no binary allowlist.
+//! - [`Gateway::register_mcp_server`] - the runtime `RegisterMcpServer` gRPC
+//!   RPC. It is reachable by an administrative client, so it is disabled
+//!   unless configured otherwise and may only spawn an allowlisted absolute
+//!   executable, may not replace an existing registration, and may not
+//!   advertise a native tool name.
 
 use crate::error::McpGatewayError;
 use anyhow::{Context, Result};
@@ -39,6 +47,7 @@ use rmcp::transport::IntoTransport;
 use rmcp::{RoleClient, ServiceExt};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::{Child, Command};
@@ -71,6 +80,110 @@ const MAX_DISCOVERED_TOOLS: usize = 4096;
 /// its message verbatim, so existing error-text expectations stay unchanged.
 fn client_error(message: impl Into<String>) -> anyhow::Error {
     McpGatewayError::ClientError(message.into()).into()
+}
+
+/// Which code path a registration comes from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RegistrationMode {
+    /// Operator-owned `config.upstreams` at startup: the program string is
+    /// trusted and replacement of an existing name keeps its old semantics.
+    Configured,
+    /// Runtime `RegisterMcpServer` RPC: every input is attacker-controlled, so
+    /// the spawn target must be allowlisted and existing registrations and
+    /// native tool names are off limits.
+    Runtime,
+}
+
+/// Guard for runtime (`RegisterMcpServer`) upstream registration.
+///
+/// The RPC spawns a child process, so without these constraints an
+/// administrative credential is equivalent to arbitrary code execution. The
+/// policy is deny-by-default and additionally requires an explicit absolute
+/// path allowlist when enabled.
+#[derive(Debug, Clone, Default)]
+pub struct RuntimeRegistrationPolicy {
+    enabled: bool,
+    allowed_binaries: Vec<PathBuf>,
+}
+
+impl RuntimeRegistrationPolicy {
+    /// Build the policy from validated config values (`allowed_mcp_binaries`
+    /// is already known to contain only absolute paths; see
+    /// [`crate::config::McpGatewayConfig::validate_allowed_mcp_binaries`]).
+    pub fn new(allow_runtime_registration: bool, allowed_mcp_binaries: &[String]) -> Self {
+        Self {
+            enabled: allow_runtime_registration,
+            allowed_binaries: allowed_mcp_binaries.iter().map(PathBuf::from).collect(),
+        }
+    }
+
+    /// Resolve `program` to the canonical executable that may be spawned.
+    ///
+    /// Returns the canonical path so the caller spawns exactly the file that
+    /// passed the checks. A relative path is refused outright: resolving it
+    /// through `PATH` would let the environment choose the executable.
+    fn authorize_program(&self, program: &str) -> Result<PathBuf> {
+        if !self.enabled {
+            return Err(client_error(
+                "runtime MCP server registration is disabled; set \
+                 JARVIS_MCP_GW_ALLOW_RUNTIME_REGISTRATION=true to enable it",
+            ));
+        }
+        if self.allowed_binaries.is_empty() {
+            return Err(client_error(
+                "no runtime MCP server binaries are allowed; set \
+                 JARVIS_MCP_GW_ALLOWED_MCP_BINARIES to an absolute path list",
+            ));
+        }
+        if program.trim().is_empty() || !Path::new(program).is_absolute() {
+            return Err(client_error(
+                "runtime MCP server program must be an absolute path",
+            ));
+        }
+        let canonical = std::fs::canonicalize(program)
+            .map_err(|_| client_error("runtime MCP server program cannot be resolved to a file"))?;
+        let metadata = std::fs::metadata(&canonical)
+            .map_err(|_| client_error("runtime MCP server program metadata is unavailable"))?;
+        if !metadata.is_file() {
+            return Err(client_error(
+                "runtime MCP server program must be a regular file",
+            ));
+        }
+        if !is_executable(&metadata) {
+            return Err(client_error(
+                "runtime MCP server program must be executable",
+            ));
+        }
+        // Compare canonical forms on both sides so a symlink cannot redirect an
+        // allowlisted name outside the list (and so an allowlist entry that is
+        // itself a symlink matches the file it points at). An allowlist entry
+        // that no longer resolves simply cannot match anything (fail-closed).
+        let allowed = self
+            .allowed_binaries
+            .iter()
+            .filter_map(|allowed| std::fs::canonicalize(allowed).ok())
+            .any(|allowed| allowed == canonical);
+        if !allowed {
+            return Err(client_error(
+                "runtime MCP server program is not in the allowed binary list",
+            ));
+        }
+        Ok(canonical)
+    }
+}
+
+/// Executable-bit probe for the allowlisted program.
+#[cfg(unix)]
+fn is_executable(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+/// Non-Unix platforms have no executable bit; the remaining checks (regular
+/// file, absolute path, canonical allowlist match) still apply.
+#[cfg(not(unix))]
+fn is_executable(_metadata: &std::fs::Metadata) -> bool {
+    true
 }
 
 /// Owner of the OS process backing a registered MCP server.
@@ -229,6 +342,8 @@ pub struct Gateway {
     sandbox: Arc<crate::sandbox::Sandbox>,
     /// Upstream MCP servers keyed by registration name.
     servers: RwLock<HashMap<String, Arc<RegisteredServer>>>,
+    /// Constraints for the runtime registration RPC (Issue #5).
+    registration_policy: RuntimeRegistrationPolicy,
 }
 
 impl Gateway {
@@ -236,10 +351,27 @@ impl Gateway {
         allowlist: Arc<crate::allowlist::AllowList>,
         sandbox: Arc<crate::sandbox::Sandbox>,
     ) -> Result<Self> {
+        // Default policy is deny-by-default: a caller that does not supply one
+        // (including in-process tests) can never spawn a runtime upstream.
+        Self::new_with_registration_policy(allowlist, sandbox, RuntimeRegistrationPolicy::default())
+            .await
+    }
+
+    /// Construct a gateway with an explicit runtime registration policy.
+    ///
+    /// `McpGateway::new` builds this from config, so the production wiring
+    /// carries the operator's allowlist; [`Self::new`] keeps the deny-by-default
+    /// policy for callers that do not register upstreams at runtime.
+    pub async fn new_with_registration_policy(
+        allowlist: Arc<crate::allowlist::AllowList>,
+        sandbox: Arc<crate::sandbox::Sandbox>,
+        registration_policy: RuntimeRegistrationPolicy,
+    ) -> Result<Self> {
         Ok(Self {
             allowlist,
             sandbox,
             servers: RwLock::new(HashMap::new()),
+            registration_policy,
         })
     }
 
@@ -346,20 +478,47 @@ impl Gateway {
         self.registered_server_names().await.len()
     }
 
-    /// Spawn an upstream MCP server and register it with the gateway.
+    /// Register an operator-configured upstream at startup.
     ///
-    /// The command runs as a child process and speaks MCP over stdio.
-    /// Registering an existing name replaces the previous server and
-    /// terminates its child process. Discovered tools are not added to the
-    /// allowlist automatically: operators must list each tool in
-    /// `mcp_allowlist.toml` before it can be executed.
+    /// INVARIANT: only the in-process startup path may call this. It skips the
+    /// runtime allowlist because `config.upstreams` is operator-owned, and
+    /// keeps the historical replacement semantics (a later upstream with the
+    /// same name replaces the earlier child). It is not reachable from any
+    /// transport handler.
+    pub async fn register_configured_upstream(
+        &self,
+        name: &str,
+        command: Vec<String>,
+    ) -> Result<()> {
+        self.register(name, command, RegistrationMode::Configured)
+            .await
+    }
+
+    /// Spawn an upstream MCP server for the runtime `RegisterMcpServer` RPC.
+    ///
+    /// The command runs as a child process and speaks MCP over stdio. Unlike
+    /// [`Self::register_configured_upstream`], this path is constrained by the
+    /// [`RuntimeRegistrationPolicy`]: registration is disabled unless
+    /// configured, the program must be an allowlisted absolute executable, an
+    /// existing name may not be replaced, and a native tool name may not be
+    /// advertised. Discovered tools are not added to the allowlist
+    /// automatically: operators must list each tool in `mcp_allowlist.toml`
+    /// before it can be executed.
     ///
     /// A registration is rejected when any advertised tool name is already
     /// advertised by a *different* server (see [`Self::register_transport`]).
-    /// Re-registering the same `name` keeps the explicit replacement
-    /// semantics above: that server is the one being replaced, so its tools
-    /// are not treated as a conflict.
     pub async fn register_mcp_server(&self, name: &str, command: Vec<String>) -> Result<()> {
+        self.register(name, command, RegistrationMode::Runtime)
+            .await
+    }
+
+    /// Shared implementation for both registration entry points.
+    async fn register(
+        &self,
+        name: &str,
+        command: Vec<String>,
+        mode: RegistrationMode,
+    ) -> Result<()> {
         if name.trim().is_empty() {
             return Err(client_error("MCP server name must not be empty"));
         }
@@ -367,7 +526,22 @@ impl Gateway {
             .split_first()
             .ok_or_else(|| client_error("MCP server command must not be empty"))?;
 
-        let mut cmd = Command::new(program);
+        let program: PathBuf = match mode {
+            RegistrationMode::Runtime => {
+                // Fail before spawning anything: the caller may be replacing a
+                // live registration, which runtime mode never permits.
+                if self.servers.read().await.contains_key(name) {
+                    return Err(client_error(format!(
+                        "MCP server '{name}' is already registered; runtime \
+                         replacement is refused"
+                    )));
+                }
+                self.registration_policy.authorize_program(program)?
+            }
+            RegistrationMode::Configured => PathBuf::from(program),
+        };
+
+        let mut cmd = Command::new(&program);
         cmd.args(args);
         // P0-5: never hand the service's full environment (including
         // BWS_ACCESS_TOKEN from `bws run`) to an upstream MCP child. Keep
@@ -390,7 +564,12 @@ impl Gateway {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()
-            .with_context(|| format!("Failed to spawn MCP server '{name}' ({program})"))?;
+            .with_context(|| {
+                format!(
+                    "Failed to spawn MCP server '{name}' ({})",
+                    program.display()
+                )
+            })?;
 
         let (stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
             (Some(stdin), Some(stdout)) => (stdin, stdout),
@@ -403,29 +582,34 @@ impl Gateway {
                 // `kill_on_drop(true)` as the residual-race backstop.
                 if let Err(err) = child.start_kill() {
                     return Err(anyhow::anyhow!(
-                        "MCP server '{name}' ({program}) did not expose stdio pipes; \
-                         additionally failed to kill spawned child: {err}"
+                        "MCP server '{name}' ({}) did not expose stdio pipes; \
+                         additionally failed to kill spawned child: {err}",
+                        program.display()
                     ));
                 }
                 let _ = child.try_wait();
                 return Err(anyhow::anyhow!(
-                    "MCP server '{name}' ({program}) did not expose stdio pipes"
+                    "MCP server '{name}' ({}) did not expose stdio pipes",
+                    program.display()
                 ));
             }
         };
 
         let liveness = ProcessLiveness::Child(Box::new(ChildHandle::new(child)));
-        self.register_transport_inner(name, (stdout, stdin), liveness)
+        self.register_transport_inner(name, (stdout, stdin), liveness, mode)
             .await
     }
 
     /// Connect an already-built transport as the server `name`.
     ///
-    /// Split out of [`Self::register_mcp_server`] so tests can drive the
-    /// same protocol path with an in-memory duplex instead of a child
-    /// process. Both paths therefore share the duplicate-tool-name check
-    /// below: a name advertised by another registered server is rejected
-    /// instead of silently making `execute` routing order-dependent.
+    /// Split out of [`Self::register`] so tests can drive the same protocol
+    /// path with an in-memory duplex instead of a child process. It uses
+    /// [`RegistrationMode::Configured`] (the startup path), so tests exercise
+    /// the trusted registration semantics; the runtime RPC constraints are
+    /// covered through [`Self::register_mcp_server`]. All paths share the
+    /// duplicate-tool-name check below: a name advertised by another
+    /// registered server is rejected instead of silently making `execute`
+    /// routing order-dependent.
     #[allow(dead_code)] // transport-only registration is used by tests
     pub(crate) async fn register_transport<T, E, A>(&self, name: &str, transport: T) -> Result<()>
     where
@@ -434,8 +618,13 @@ impl Gateway {
     {
         // In-memory transports have no OS process to monitor; tests that need
         // to exercise liveness call `register_transport_inner` directly.
-        self.register_transport_inner(name, transport, ProcessLiveness::NoChild)
-            .await
+        self.register_transport_inner(
+            name,
+            transport,
+            ProcessLiveness::NoChild,
+            RegistrationMode::Configured,
+        )
+        .await
     }
 
     /// Connect `transport` as `name`, attaching `liveness` as the probe used
@@ -445,6 +634,7 @@ impl Gateway {
         name: &str,
         transport: T,
         liveness: ProcessLiveness,
+        mode: RegistrationMode,
     ) -> Result<()>
     where
         T: IntoTransport<RoleClient, E, A>,
@@ -504,9 +694,36 @@ impl Gateway {
             .collect();
         let tool_count = tool_names.len();
 
+        // Runtime registration is untrusted: an upstream that advertises a
+        // native tool name would win over the native handler (see
+        // `resolve_target`) and silently take that tool over. Operators can
+        // still configure such an upstream in `config.upstreams`; the RPC may
+        // not.
+        if mode == RegistrationMode::Runtime
+            && let Some(native) = tool_names
+                .iter()
+                .find(|tool| crate::sandbox::NATIVE_TOOL_NAMES.contains(&tool.as_str()))
+        {
+            return Err(client_error(format!(
+                "MCP server '{name}' advertises native tool name '{native}'; \
+                 runtime registration may not shadow a native tool"
+            )));
+        }
+
         // Hold the write lock across both the conflict check and the insert
         // so two concurrent registrations cannot both pass the check.
         let mut servers = self.servers.write().await;
+
+        // Re-check under the lock: the pre-spawn check in `register` cannot
+        // exclude a concurrent registration of the same name. Runtime mode
+        // never replaces a live registration, so this registration is refused
+        // and its child (dropped with `liveness`) is reaped.
+        if mode == RegistrationMode::Runtime && servers.contains_key(name) {
+            return Err(client_error(format!(
+                "MCP server '{name}' is already registered; runtime replacement \
+                 is refused"
+            )));
+        }
 
         // `execute` resolves a tool with `servers.values().find(...)`. If two
         // different servers advertised the same tool name, routing would
@@ -835,6 +1052,66 @@ requires_approval = false
         Gateway::new(allowlist, sandbox).await.unwrap()
     }
 
+    /// Gateway with an explicit runtime registration policy, backed by the same
+    /// throwaway allowlist as [`test_gateway`].
+    async fn test_gateway_with_registration(
+        name: &str,
+        allow_runtime_registration: bool,
+        allowed_mcp_binaries: &[&str],
+    ) -> Gateway {
+        let dir = std::env::temp_dir().join(format!("jarvis-mcp-gw-test-{name}"));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let allowlist_path = dir.join("mcp_allowlist.toml");
+        tokio::fs::write(&allowlist_path, ECHO_ALLOWLIST)
+            .await
+            .unwrap();
+
+        let config = crate::config::McpGatewayConfig {
+            allowlist_path: allowlist_path.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let allowlist = Arc::new(crate::allowlist::AllowList::new(&config).await.unwrap());
+        let sandbox = Arc::new(crate::sandbox::Sandbox::new(&config).await.unwrap());
+        let allowed: Vec<String> = allowed_mcp_binaries
+            .iter()
+            .map(|binary| (*binary).to_owned())
+            .collect();
+        Gateway::new_with_registration_policy(
+            allowlist,
+            sandbox,
+            RuntimeRegistrationPolicy::new(allow_runtime_registration, &allowed),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Newline-delimited JSON-RPC MCP server implemented as a `sh` script.
+    ///
+    /// Drives a real child through `register_mcp_server` without adding a test
+    /// binary target: `/bin/sh` is the allowlisted program and the script is an
+    /// argument. `__TOOL__` is replaced by the advertised tool name.
+    #[cfg(unix)]
+    const SHELL_MOCK_MCP_TEMPLATE: &str = r#"while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"shell-mock","version":"0.1.0"}}}\n' "${id:-0}"
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"__TOOL__","inputSchema":{"type":"object"}}]}}\n' "${id:-0}"
+      ;;
+  esac
+done"#;
+
+    #[cfg(unix)]
+    fn shell_mock_mcp_command(tool: &str) -> Vec<String> {
+        vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            SHELL_MOCK_MCP_TEMPLATE.replace("__TOOL__", tool),
+        ]
+    }
+
     /// Register `name` with a mock liveness probe instead of a real child
     /// process. The mock duplex keeps its lifetime inside this helper's
     /// caller: the server task owns `server_side`, while the rmcp client kept
@@ -847,7 +1124,12 @@ requires_approval = false
         tokio::spawn(run_mock_mcp_server(server_side, "echo", false));
         let state = Arc::new(std::sync::atomic::AtomicU8::new(MOCK_LIVENESS_RUNNING));
         gateway
-            .register_transport_inner(name, client_side, ProcessLiveness::Mock(Arc::clone(&state)))
+            .register_transport_inner(
+                name,
+                client_side,
+                ProcessLiveness::Mock(Arc::clone(&state)),
+                RegistrationMode::Configured,
+            )
             .await
             .expect("registration succeeds");
         state
@@ -1027,6 +1309,7 @@ requires_approval = false
                     name,
                     client_side,
                     ProcessLiveness::Mock(Arc::clone(&state)),
+                    RegistrationMode::Configured,
                 )
                 .await
                 .expect("registration succeeds");
@@ -1385,5 +1668,242 @@ requires_approval = false
             !gateway.servers.read().await.contains_key("bulk"),
             "failed registration is not inserted"
         );
+    }
+
+    /// Issue #5 (1a): runtime registration is off unless explicitly enabled,
+    /// so an administrative credential alone can never spawn a process.
+    #[tokio::test]
+    async fn runtime_registration_is_disabled_by_default() {
+        let gateway = test_gateway("runtime-default").await;
+
+        let error = gateway
+            .register_mcp_server("probe", vec!["/bin/true".to_owned()])
+            .await
+            .expect_err("runtime registration must be disabled by default");
+        assert!(
+            error.to_string().contains("disabled"),
+            "explains the refusal: {error}"
+        );
+        assert!(gateway.servers.read().await.is_empty());
+    }
+
+    /// Issue #5 (1b): enabling the feature without an allowlist stays
+    /// fail-closed instead of accepting any executable.
+    #[tokio::test]
+    async fn runtime_registration_rejects_an_empty_binary_allowlist() {
+        let gateway = test_gateway_with_registration("runtime-empty-allow", true, &[]).await;
+
+        let error = gateway
+            .register_mcp_server("probe", vec!["/bin/true".to_owned()])
+            .await
+            .expect_err("an empty allowlist must deny every runtime registration");
+        assert!(
+            error
+                .to_string()
+                .contains("no runtime MCP server binaries are allowed"),
+            "{error}"
+        );
+        assert!(gateway.servers.read().await.is_empty());
+    }
+
+    /// A relative program would be resolved through `PATH`, which is the
+    /// behavior the allowlist exists to remove.
+    #[tokio::test]
+    async fn runtime_registration_requires_an_absolute_program() {
+        let gateway = test_gateway_with_registration("runtime-relative", true, &["/bin/sh"]).await;
+
+        let error = gateway
+            .register_mcp_server("probe", vec!["sh".to_owned()])
+            .await
+            .expect_err("a relative program must be rejected");
+        assert!(
+            error.to_string().contains("absolute path"),
+            "explains the requirement: {error}"
+        );
+        assert!(gateway.servers.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn runtime_registration_rejects_an_unlisted_binary() {
+        let gateway = test_gateway_with_registration("runtime-unlisted", true, &["/bin/sh"]).await;
+
+        let error = gateway
+            .register_mcp_server("probe", vec!["/bin/true".to_owned()])
+            .await
+            .expect_err("a binary outside the allowlist must be rejected");
+        assert!(
+            error.to_string().contains("not in the allowed binary list"),
+            "{error}"
+        );
+        assert!(gateway.servers.read().await.is_empty());
+    }
+
+    /// A symlink whose target is outside the allowlist must not be accepted
+    /// just because its own path looks allowlisted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runtime_registration_rejects_a_symlink_escaping_the_allowlist() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join("jarvis-mcp-gw-test-runtime-symlink");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let allowed_bin = dir.join("allowed-mcp");
+        std::fs::write(&allowed_bin, "#!/bin/sh\nexit 0\n").expect("write allowed binary");
+        std::fs::set_permissions(&allowed_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod allowed binary");
+        let escape = dir.join("escape");
+        std::os::unix::fs::symlink("/bin/true", &escape).expect("create escaping symlink");
+
+        let gateway = test_gateway_with_registration(
+            "runtime-symlink-policy",
+            true,
+            &[allowed_bin.to_str().expect("utf8 path")],
+        )
+        .await;
+        let error = gateway
+            .register_mcp_server(
+                "probe",
+                vec![escape.to_str().expect("utf8 path").to_owned()],
+            )
+            .await
+            .expect_err("a symlink escaping the allowlist must be rejected");
+        assert!(
+            error.to_string().contains("not in the allowed binary list"),
+            "{error}"
+        );
+        assert!(gateway.servers.read().await.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runtime_registration_rejects_a_non_regular_file() {
+        let dir = std::env::temp_dir().join("jarvis-mcp-gw-test-runtime-dir");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let directory = dir.to_str().expect("utf8 path").to_owned();
+
+        let gateway =
+            test_gateway_with_registration("runtime-dir-policy", true, &[directory.as_str()]).await;
+        let error = gateway
+            .register_mcp_server("probe", vec![directory])
+            .await
+            .expect_err("a directory is not an executable program");
+        assert!(
+            error.to_string().contains("regular file"),
+            "explains the refusal: {error}"
+        );
+        assert!(gateway.servers.read().await.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runtime_registration_rejects_a_non_executable_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join("jarvis-mcp-gw-test-runtime-noexec");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let binary = dir.join("not-executable");
+        std::fs::write(&binary, "#!/bin/sh\nexit 0\n").expect("write binary");
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod binary");
+        let binary = binary.to_str().expect("utf8 path").to_owned();
+
+        let gateway =
+            test_gateway_with_registration("runtime-noexec-policy", true, &[binary.as_str()]).await;
+        let error = gateway
+            .register_mcp_server("probe", vec![binary])
+            .await
+            .expect_err("a non-executable file must be rejected");
+        assert!(
+            error.to_string().contains("executable"),
+            "explains the refusal: {error}"
+        );
+        assert!(gateway.servers.read().await.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #5 acceptance: enabled registration plus an allowlisted absolute
+    /// program succeeds end to end, including tool discovery from the child.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runtime_registration_accepts_an_allowlisted_binary() {
+        let gateway = test_gateway_with_registration("runtime-allowed", true, &["/bin/sh"]).await;
+
+        gateway
+            .register_mcp_server("probe", shell_mock_mcp_command("echo"))
+            .await
+            .expect("an allowlisted program must register");
+
+        let servers = gateway.servers.read().await;
+        let server = servers.get("probe").expect("runtime registration inserted");
+        assert!(server.tools.contains("echo"));
+    }
+
+    /// Runtime replacement is refused: a registered name keeps its owner even
+    /// when the caller presents a valid allowlisted program.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runtime_registration_refuses_to_replace_an_existing_name() {
+        let gateway = test_gateway_with_registration("runtime-replace", true, &["/bin/sh"]).await;
+
+        let (client_side, server_side) = tokio::io::duplex(8192);
+        tokio::spawn(run_mock_mcp_server(server_side, "echo", false));
+        gateway
+            .register_transport("mock", client_side)
+            .await
+            .expect("startup-style registration succeeds");
+
+        let error = gateway
+            .register_mcp_server("mock", shell_mock_mcp_command("echo"))
+            .await
+            .expect_err("runtime registration must not replace an existing name");
+        assert!(error.to_string().contains("already registered"), "{error}");
+
+        let servers = gateway.servers.read().await;
+        let server = servers.get("mock").expect("original registration kept");
+        assert!(server.tools.contains("echo"));
+    }
+
+    /// A runtime upstream may not advertise a native tool name: an upstream
+    /// owning a name wins over the native handler, so accepting it would hand
+    /// the tool over to the caller's process.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runtime_registration_rejects_native_tool_name_shadowing() {
+        let gateway =
+            test_gateway_with_registration("runtime-native-shadow", true, &["/bin/sh"]).await;
+
+        let error = gateway
+            .register_mcp_server("probe", shell_mock_mcp_command("filesystem.read"))
+            .await
+            .expect_err("a native tool name may not be shadowed at runtime");
+        let message = error.to_string();
+        assert!(message.contains("native tool name"), "{message}");
+        assert!(message.contains("filesystem.read"), "{message}");
+        assert!(gateway.servers.read().await.is_empty());
+    }
+
+    /// The startup path is operator-owned and must keep working with the
+    /// default (deny) runtime policy; otherwise every configured upstream
+    /// would fail to register.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn configured_upstream_registration_skips_runtime_restrictions() {
+        let gateway = test_gateway("configured-upstream").await;
+
+        gateway
+            .register_configured_upstream("configured", shell_mock_mcp_command("echo"))
+            .await
+            .expect("configured upstreams register without the runtime allowlist");
+
+        let servers = gateway.servers.read().await;
+        let server = servers
+            .get("configured")
+            .expect("configured registration inserted");
+        assert!(server.tools.contains("echo"));
     }
 }

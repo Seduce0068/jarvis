@@ -20,6 +20,20 @@ use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 /// Maximum bytes returned by a native read/git handler.
 const NATIVE_MAX_OUTPUT: usize = 1024 * 1024;
 
+/// Tool names served by the native Rust handlers.
+///
+/// Also consulted by runtime upstream registration: an untrusted
+/// `RegisterMcpServer` call may not advertise one of these names, because an
+/// upstream that owns a name wins over the native handler (see
+/// [`crate::gateway`]'s routing notes) and would therefore take the tool over.
+pub(crate) const NATIVE_TOOL_NAMES: &[&str] = &[
+    "filesystem.read",
+    "filesystem.list",
+    "git.status",
+    "git.diff",
+    "web.fetch",
+];
+
 /// `web.fetch` のデフォルト/上限サイズと最大リダイレクト数。
 const WEB_FETCH_DEFAULT_MAX_BYTES: usize = 256 * 1024;
 const WEB_FETCH_HARD_MAX_BYTES: usize = 1024 * 1024;
@@ -174,10 +188,7 @@ impl Sandbox {
         tool_config: &crate::allowlist::AllowedTool,
     ) -> Result<Value> {
         // Tools with a native Rust handler never depend on an agent runtime CLI.
-        if matches!(
-            tool,
-            "filesystem.read" | "filesystem.list" | "git.status" | "git.diff" | "web.fetch"
-        ) {
+        if NATIVE_TOOL_NAMES.contains(&tool) {
             return self.execute_native(tool, args, tool_config).await;
         }
         // Runtime-agnostic fallback (ADR-0002): there is no agent-runtime CLI

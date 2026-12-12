@@ -194,8 +194,8 @@ const OTLP_EXPORTER_ERROR_CATEGORY: &str = "opentelemetry_otlp::SpanExporter::bu
 
 /// Emit the non-fatal OTLP exporter failure warning using fixed fields only.
 ///
-/// `_endpoint` is intentionally unused: the URL may contain userinfo
-/// (`https://user:token@host`), a query token, or a path, and this warning is
+/// `_endpoint` is intentionally unused: the URL may carry userinfo (a user and
+/// password pair), a query token, or path segments, and this warning is
 /// exported through JSON logs to the central OTLP/Grafana pipeline. Passing it
 /// in keeps the regression test on the same call site as production code.
 fn warn_otlp_exporter_failure(endpoint_configured: bool, _endpoint: &str) {
@@ -309,7 +309,8 @@ async fn main() -> Result<()> {
     // Register every configured upstream before the listeners start. A
     // failure aborts startup (fail-closed): the gateway must never come up
     // silently missing a capability it was explicitly configured to provide.
-    // Runtime registration via RegisterMcpServer stays unchanged.
+    // This is the operator-owned startup path; the runtime
+    // `RegisterMcpServer` RPC is a separate, deny-by-default entry point.
     for upstream in &config.upstreams {
         info!(
             server = %upstream.name,
@@ -317,7 +318,7 @@ async fn main() -> Result<()> {
             "Registering configured MCP upstream"
         );
         gateway
-            .register_mcp_server(&upstream.name, upstream.command.clone())
+            .register_configured_upstream(&upstream.name, upstream.command.clone())
             .await
             .with_context(|| {
                 format!(
