@@ -74,6 +74,11 @@ SAFE_PATHS = (
     "AGENTS.md",
     "ci/review-gate.yml",
     "infra/README.md",
+    # I117-A: the PII detector and its PEM header fixtures are detection
+    # material, not credentials. The implantable PEM bodies live in
+    # PEM_BODY/PEM_TAIL constants, so a real key block added here still shows
+    # up as a "review (safe path)" line instead of disappearing.
+    "rust/jarvis-context/src/pii.rs",
 )
 
 
@@ -197,7 +202,11 @@ def main() -> int:
         safe = path in SAFE_PATHS  # exact match, never a prefix
         for lineno, line in enumerate(text.splitlines(), 1):
             if PRIVATE_KEY.search(line):
-                findings.append((path, lineno, "PRIVATE_KEY", "VALUE-LIKE"))
+                # A safe path (the detector's own PEM fixtures) is review-only
+                # for the same reason ASSIGNMENT matches are: the literal is
+                # detection material, not an implanted credential.
+                kind = "review (safe path)" if safe else "VALUE-LIKE"
+                findings.append((path, lineno, "PRIVATE_KEY", kind))
                 continue
             match = ASSIGNMENT.search(line)
             if not match:
