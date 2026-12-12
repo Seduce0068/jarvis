@@ -79,6 +79,9 @@ tonic-prost-build = "0.14"
 #   コンパイル時間・Heavy 依存が増加する（実測値は未確認）。
 axum = { version = "0.7", features = ["tracing"] }
 # tower-http は参照0のため削除。CORS / trace / body-limit ミドルウェアを追加するなら再宣言。
+# `LengthLimitError` の型判定（I64-C）に使う。axum 0.7 が既に lock 内で
+# 同版を要求しているため、新しい crate は lock に増えない。
+http-body-util = "0.1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 futures-util = "0.3"
 
@@ -129,6 +132,8 @@ uuid = { version = "1.29", features = ["serde", "v4"] }
 
 # Crypto
 sha2 = "0.10"
+# hmac 0.13 は digest 0.11 系で sha2 0.10 と型が合わないため 0.12 系に固定する。
+hmac = "0.12"
 hex = "0.4"
 
 # Testing

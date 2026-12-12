@@ -2,10 +2,23 @@
 
 use crate::ports::{ContextProvider, PolicyGate};
 use anyhow::Result;
-use axum::{Json, Router, extract::State, routing::post};
+use axum::{
+    Json, Router,
+    body::{Body, HttpBody as _, to_bytes},
+    extract::{Request, State},
+    http::{HeaderMap, Method, StatusCode, header::CONTENT_LENGTH},
+    middleware::Next,
+    response::Response,
+    routing::post,
+};
+use hmac::{Hmac, Mac};
 use jarvis_core::{BareJson, EventSource, UnifiedEvent};
 use serde_json::Value;
+use sha2::Sha256;
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{info, instrument};
 
@@ -185,19 +198,350 @@ impl Normalizer {
     }
 
     pub async fn start_webhook_server(this: Arc<Self>) -> Result<()> {
-        let app = Router::new()
-            .route("/webhook/ha", post(ha_webhook))
-            .route("/webhook/android", post(android_webhook))
-            .route("/webhook/gmail", post(gmail_webhook))
-            .route("/webhook/calendar", post(calendar_webhook))
-            .with_state(this.clone())
-            .layer(axum::middleware::from_fn(crate::http::track_metrics));
+        let app = webhook_router(this.clone(), WebhookAuth::from_process());
 
         let listener = tokio::net::TcpListener::bind(&this.config.webhook_addr).await?;
         info!("Webhook server listening on {}", this.config.webhook_addr);
         axum::serve(listener, app).await?;
         Ok(())
     }
+}
+
+/// Worst-case webhook body the gate will buffer. Deliberately equal to axum's
+/// `DEFAULT_LIMIT`: the gate must not widen what the handlers accept.
+const WEBHOOK_BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+/// Accepted clock skew for `x-jarvis-event-timestamp`, in seconds.
+const WEBHOOK_TIMESTAMP_SKEW_SECS: i64 = 300;
+
+/// Upper bound on a delivery id.
+const WEBHOOK_DELIVERY_MAX_LEN: usize = 128;
+
+/// How long an accepted delivery id stays in the replay table.
+const WEBHOOK_REPLAY_WINDOW: Duration = Duration::from_secs(600);
+
+/// Hard cap on the replay table so signed traffic cannot grow it without bound.
+const WEBHOOK_REPLAY_CAPACITY: usize = 4096;
+
+/// Authentication and replay-protection state for the 8085 webhook router.
+///
+/// Deliberately not `Debug`: the configured token and signing secret must never
+/// appear in a log, trace record or error body.
+#[derive(Clone)]
+struct WebhookAuth {
+    token: crate::http::AuthState,
+    signing_secret: Option<String>,
+    seen_deliveries: Arc<Mutex<HashMap<String, Instant>>>,
+}
+
+impl WebhookAuth {
+    fn new(token: Option<String>, signing_secret: Option<String>) -> Self {
+        Self {
+            token: crate::http::AuthState::new(token.as_deref()),
+            signing_secret: crate::config::effective_secret(signing_secret),
+            seen_deliveries: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Build the gate from the pair published by [`crate::config::webhook_auth`].
+    fn from_process() -> Self {
+        let (token, signing_secret) = crate::config::webhook_auth();
+        Self::new(token, signing_secret)
+    }
+
+    /// `false` when no authentication factor is configured; the gate then
+    /// rejects every request instead of inheriting the legacy open path.
+    fn configured(&self) -> bool {
+        self.token.is_configured() || self.signing_secret.is_some()
+    }
+
+    /// Record `delivery` as seen; `false` means it was already accepted inside
+    /// the replay window. The lock is held for this synchronous section only.
+    fn accept_delivery(&self, delivery: &str) -> bool {
+        let now = Instant::now();
+        let mut seen = match self.seen_deliveries.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        seen.retain(|_, at| now.duration_since(*at) < WEBHOOK_REPLAY_WINDOW);
+        if seen.contains_key(delivery) {
+            return false;
+        }
+        if seen.len() >= WEBHOOK_REPLAY_CAPACITY {
+            let oldest = seen
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(id, _)| id.clone());
+            if let Some(oldest) = oldest {
+                seen.remove(&oldest);
+            }
+        }
+        seen.insert(delivery.to_owned(), now);
+        true
+    }
+}
+
+/// Build the 8085 webhook router.
+///
+/// `track_metrics` is the outermost layer so requests rejected by the gate
+/// (401/409/413) are still counted in `jarvis_http_requests_total`; the
+/// authentication gate runs before every handler.
+///
+/// INVARIANT: when both the token and the signing secret are configured the
+/// gate requires both (`AND`); per-route factor selection is not supported.
+fn webhook_router(normalizer: Arc<Normalizer>, auth: WebhookAuth) -> Router {
+    if !auth.configured() {
+        tracing::warn!(
+            "webhook ingress: neither the webhook token nor the signing secret is \
+             configured; rejecting every webhook request with 401"
+        );
+    }
+    Router::new()
+        .route("/webhook/ha", post(ha_webhook))
+        .route("/webhook/android", post(android_webhook))
+        .route("/webhook/gmail", post(gmail_webhook))
+        .route("/webhook/calendar", post(calendar_webhook))
+        .with_state(normalizer)
+        .layer(axum::middleware::from_fn_with_state(
+            auth,
+            require_webhook_auth,
+        ))
+        .layer(axum::middleware::from_fn(crate::http::track_metrics))
+}
+
+/// Fail-closed authentication gate for the four 8085 webhook endpoints.
+///
+/// Factors, in order: the shared token, then (when a signing secret is set) the
+/// HMAC-SHA256 signature over `timestamp.delivery.body` with a bounded clock
+/// skew, then the replay check on the delivery id. Every rejection is an
+/// empty-bodied status; the log record carries only the method, the path and a
+/// fixed reason code, never a header value, token, signature or body byte.
+async fn require_webhook_auth(
+    State(auth): State<WebhookAuth>,
+    request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    if !auth.configured() {
+        return Err(reject_webhook(
+            request.method(),
+            request.uri().path(),
+            StatusCode::UNAUTHORIZED,
+            "no_credentials",
+        ));
+    }
+    if auth.token.is_configured() && !crate::http::header_token_allowed(&auth.token, &request) {
+        return Err(reject_webhook(
+            request.method(),
+            request.uri().path(),
+            StatusCode::UNAUTHORIZED,
+            "invalid_token",
+        ));
+    }
+    let Some(secret) = auth.signing_secret.as_deref() else {
+        return Ok(next.run(request).await);
+    };
+
+    let Some((timestamp, delivery, signature)) = signing_headers(request.headers()) else {
+        return Err(reject_webhook(
+            request.method(),
+            request.uri().path(),
+            StatusCode::UNAUTHORIZED,
+            "missing_signature_headers",
+        ));
+    };
+    if !timestamp_is_fresh(&timestamp) {
+        return Err(reject_webhook(
+            request.method(),
+            request.uri().path(),
+            StatusCode::UNAUTHORIZED,
+            "stale_timestamp",
+        ));
+    }
+    if !valid_delivery(&delivery) {
+        return Err(reject_webhook(
+            request.method(),
+            request.uri().path(),
+            StatusCode::UNAUTHORIZED,
+            "invalid_delivery",
+        ));
+    }
+
+    // INVARIANT: the signature covers the raw body, so the gate buffers it
+    // under its own 2 MiB ceiling and replays it unchanged downstream.
+    let (parts, body) = request.into_parts();
+    if declared_body_too_large(&parts.headers, &body) {
+        return Err(reject_webhook(
+            &parts.method,
+            parts.uri.path(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "body_too_large",
+        ));
+    }
+    let bytes = match to_bytes(body, WEBHOOK_BODY_LIMIT).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let status = body_buffer_failure_status(&error);
+            let reason = if status == StatusCode::PAYLOAD_TOO_LARGE {
+                "body_too_large"
+            } else {
+                "body_unreadable"
+            };
+            return Err(reject_webhook(
+                &parts.method,
+                parts.uri.path(),
+                status,
+                reason,
+            ));
+        }
+    };
+    if !signature_matches(secret, &timestamp, &delivery, &bytes, &signature) {
+        return Err(reject_webhook(
+            &parts.method,
+            parts.uri.path(),
+            StatusCode::UNAUTHORIZED,
+            "invalid_signature",
+        ));
+    }
+    if !auth.accept_delivery(&delivery) {
+        return Err(reject_webhook(
+            &parts.method,
+            parts.uri.path(),
+            StatusCode::CONFLICT,
+            "replayed_delivery",
+        ));
+    }
+    Ok(next
+        .run(Request::from_parts(parts, Body::from(bytes)))
+        .await)
+}
+
+/// Fixed-vocabulary rejection record: method, path and a reason code only.
+fn reject_webhook(
+    method: &Method,
+    path: &str,
+    status: StatusCode,
+    reason: &'static str,
+) -> StatusCode {
+    tracing::warn!(
+        %method,
+        %path,
+        reason,
+        "webhook ingress: rejecting request"
+    );
+    status
+}
+
+/// Required signature headers, or `None` when one is absent or not valid ASCII
+/// header text. Values are returned as owned strings so they outlive the split
+/// of the request into parts and body.
+fn signing_headers(headers: &HeaderMap) -> Option<(String, String, String)> {
+    let read = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    };
+    Some((
+        read(crate::config::WEBHOOK_TIMESTAMP_HEADER)?,
+        read(crate::config::WEBHOOK_DELIVERY_HEADER)?,
+        read(crate::config::WEBHOOK_SIGNATURE_HEADER)?,
+    ))
+}
+
+/// Integer unix-seconds timestamp within the accepted skew of the wall clock.
+///
+/// `checked_sub` matters: `i64::MIN` / `i64::MAX` in the header would otherwise
+/// overflow the subtraction (`overflow-checks` is on in the dev/test profile, so
+/// that is a panic) or wrap into a "fresh" delta in an unchecked release build.
+fn timestamp_is_fresh(timestamp: &str) -> bool {
+    timestamp.parse::<i64>().is_ok_and(|timestamp| {
+        chrono::Utc::now()
+            .timestamp()
+            .checked_sub(timestamp)
+            .is_some_and(|delta| delta.unsigned_abs() <= WEBHOOK_TIMESTAMP_SKEW_SECS as u64)
+    })
+}
+
+/// INVARIANT: a delivery id is 1..=`WEBHOOK_DELIVERY_MAX_LEN` bytes of
+/// `[A-Za-z0-9_-]` and is used verbatim as the replay key.
+///
+/// The `.` used to separate the signing message fields is deliberately not
+/// allowed: a delivery containing `.` would let two different
+/// `(timestamp, delivery)` pairs produce the same signed message, so the
+/// separator stays unambiguous.
+fn valid_delivery(delivery: &str) -> bool {
+    !delivery.is_empty()
+        && delivery.len() <= WEBHOOK_DELIVERY_MAX_LEN
+        && delivery
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+/// INVARIANT: a body already known to exceed [`WEBHOOK_BODY_LIMIT`] is rejected
+/// before a single byte is buffered, so the gate's ceiling does not depend on
+/// [`axum::body::to_bytes`] alone.
+fn declared_body_too_large(headers: &HeaderMap, body: &Body) -> bool {
+    let content_length = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    content_length.is_some_and(|length| length > WEBHOOK_BODY_LIMIT as u64)
+        || body
+            .size_hint()
+            .upper()
+            .is_some_and(|upper| upper > WEBHOOK_BODY_LIMIT as u64)
+}
+
+/// INVARIANT (I64-C): a body-buffer failure is a 413 only when axum reports a
+/// length-limit overflow; a client disconnect or a stream read error is a 400,
+/// matching `jarvis_core::BareJson`. The branch is identified by the
+/// `http_body_util::LengthLimitError` type reached through `Error::source()`,
+/// never by message text.
+fn body_buffer_failure_status(error: &axum::Error) -> StatusCode {
+    let mut source = std::error::Error::source(error);
+    for _ in 0..8 {
+        let Some(current) = source else {
+            break;
+        };
+        if current
+            .downcast_ref::<http_body_util::LengthLimitError>()
+            .is_some()
+        {
+            return StatusCode::PAYLOAD_TOO_LARGE;
+        }
+        source = std::error::Error::source(current);
+    }
+    StatusCode::BAD_REQUEST
+}
+
+/// Constant-time check of `sha256=<64 hex>` against
+/// `HMAC-SHA256(secret, "{timestamp}.{delivery}.{body}")`.
+fn signature_matches(
+    secret: &str,
+    timestamp: &str,
+    delivery: &str,
+    body: &[u8],
+    presented: &str,
+) -> bool {
+    let Some(presented) = presented.strip_prefix("sha256=") else {
+        return false;
+    };
+    if presented.len() != 64 || !presented.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return false;
+    }
+    let mut message = Vec::with_capacity(timestamp.len() + delivery.len() + body.len() + 2);
+    message.extend_from_slice(timestamp.as_bytes());
+    message.push(b'.');
+    message.extend_from_slice(delivery.as_bytes());
+    message.push(b'.');
+    message.extend_from_slice(body);
+
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret.as_bytes()) else {
+        return false;
+    };
+    mac.update(&message);
+    let computed = hex::encode(mac.finalize().into_bytes());
+    crate::config::constant_time_eq(&computed, &presented.to_ascii_lowercase())
 }
 
 /// Pure payload -> `UnifiedEvent` conversion for Home Assistant webhooks.
@@ -668,19 +1012,27 @@ mod tests {
     /// `jarvis_http_requests_total` middleware already wired on the 8083 HTTP
     /// router. A dynamic counter assertion would require a process-global
     /// recorder (test binaries never run `main`'s `install_metrics`), so guard
-    /// the wiring at the source level. The slice is limited to
-    /// `start_webhook_server`'s Router construction, so the literals in this
-    /// test live outside it and cannot create a false positive.
+    /// the wiring at the source level. The slice is limited to `webhook_router`
+    /// (the extracted Router builder) so the literals in this test live outside
+    /// it and cannot create a false positive.
+    ///
+    /// Issue #6 moved the construction out of `start_webhook_server` so the
+    /// gate could be tested without binding a socket; the ordering contract is
+    /// unchanged and now also pins the auth layer *inside* `track_metrics`.
     #[test]
     fn webhook_router_layers_track_metrics_after_with_state() {
         const SRC: &str = include_str!("normalizer.rs");
-        const FN_MARKER: &str = "pub async fn start_webhook_server";
+        const FN_MARKER: &str = "fn webhook_router";
+        const END_MARKER: &str = "fn ha_webhook_event";
         const LAYER: &str = ".layer(axum::middleware::from_fn(crate::http::track_metrics))";
+        const AUTH_LAYER: &str = ".layer(axum::middleware::from_fn_with_state(";
 
-        let at = SRC.find(FN_MARKER).expect("start_webhook_server exists");
+        let at = SRC.find(FN_MARKER).expect("webhook_router exists");
         let tail = &SRC[at..];
-        let serve_at = tail.find("axum::serve").expect("webhook serve call exists");
-        let body = &tail[..serve_at]; // Router construction only.
+        let end_at = tail
+            .find(END_MARKER)
+            .expect("webhook_router body is delimited");
+        let body = &tail[..end_at]; // Router construction only.
 
         let with_state_at = body
             .find(".with_state(")
@@ -692,6 +1044,77 @@ mod tests {
             layer_at > with_state_at,
             "track_metrics must be layered after with_state so state is preserved"
         );
+
+        let auth_layer_at = body
+            .find(AUTH_LAYER)
+            .expect("webhook Router must layer the auth middleware");
+        assert!(
+            auth_layer_at > with_state_at,
+            "the auth gate must be layered after with_state"
+        );
+        assert!(
+            auth_layer_at < layer_at,
+            "track_metrics must stay outermost so 401/409 are counted"
+        );
+
+        // ISSUE #6: axum applies a `.layer(` only to the routes registered
+        // before it, so a route added after the first layer would serve
+        // unauthenticated traffic while this file still compiles. Pin that no
+        // `.route(` follows any `.layer(` in the builder body.
+        let first_layer_at = body
+            .find(".layer(")
+            .expect("webhook Router must layer middleware");
+        assert!(
+            !body[first_layer_at..].contains(".route("),
+            "every webhook route must be registered before the outermost layer"
+        );
+
+        // The bind path must use the extracted builder, not its own Router.
+        const SERVE_MARKER: &str = "pub async fn start_webhook_server";
+        let serve_at = SRC.find(SERVE_MARKER).expect("start_webhook_server exists");
+        let serve_tail = &SRC[serve_at..];
+        let serve_end = serve_tail
+            .find("axum::serve")
+            .expect("webhook serve call exists");
+        assert!(
+            serve_tail[..serve_end].contains("webhook_router("),
+            "start_webhook_server must bind the extracted webhook_router"
+        );
+    }
+
+    /// Issue #6 guard for criterion (f): the rejection record must stay at
+    /// method / path / reason. Assembling the message with `concat!` keeps this
+    /// assertion from matching its own literal through `include_str!`.
+    #[test]
+    fn webhook_rejection_log_carries_no_request_values() {
+        const SRC: &str = include_str!("normalizer.rs");
+        const FN_MARKER: &str = "fn reject_webhook";
+        const MSG: &str = concat!("webhook ingress: rejecting ", "request");
+
+        let at = SRC.find(FN_MARKER).expect("reject_webhook exists");
+        let tail = &SRC[at..];
+        let msg_at = tail.find(MSG).expect("rejection record exists");
+        let start = tail[..msg_at]
+            .rfind("tracing::warn!(")
+            .expect("rejection is a warn record");
+        let record = &tail[start..msg_at + MSG.len()];
+
+        for field in ["%method", "%path", "reason"] {
+            assert!(record.contains(field), "rejection record missing {field}");
+        }
+        for leaked in [
+            "token",
+            "secret",
+            "signature",
+            "delivery",
+            "headers",
+            "body",
+        ] {
+            assert!(
+                !record.contains(leaked),
+                "rejection record must not carry {leaked}"
+            );
+        }
     }
 
     #[test]
@@ -1061,5 +1484,525 @@ mod tests {
         let types = probe.event_types.lock().expect("event types mutex");
         assert_eq!(types.len(), 1);
         assert_eq!(types[0], "worker_seam_probe");
+    }
+
+    use axum::http::HeaderValue;
+    use tower::util::ServiceExt;
+
+    const WEBHOOK_TEST_TOKEN: &str = "webhook-test-token";
+    const WEBHOOK_TEST_SECRET: &str = "webhook-test-signing-secret";
+    /// INVARIANT: well-formed but wrong; a request using it fails the signature
+    /// check, not the header-shape check.
+    const WEBHOOK_TEST_BAD_SIGNATURE: &str = concat!(
+        "sha256=00000000000000000000000000000000",
+        "00000000000000000000000000000000"
+    );
+
+    /// Build the real webhook router against a channel-backed `Normalizer`, so
+    /// the tests never bind the 8085 socket.
+    fn webhook_test_router(
+        token: Option<&str>,
+        signing_secret: Option<&str>,
+    ) -> (Router, mpsc::Receiver<UnifiedEvent>) {
+        let (tx, rx) = mpsc::channel(8);
+        let normalizer = Arc::new(Normalizer::with_event_tx(tx));
+        let auth = WebhookAuth::new(token.map(str::to_owned), signing_secret.map(str::to_owned));
+        (webhook_router(normalizer, auth), rx)
+    }
+
+    fn webhook_request(path: &str, body: &str) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_owned()))
+            .expect("webhook request builds")
+    }
+
+    fn webhook_request_with_body(path: &str, body: Body) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(body)
+            .expect("webhook request builds")
+    }
+
+    /// INVARIANT: one frame, no declared length — the gate cannot reject it
+    /// before reading, so `to_bytes` classifies the failure.
+    fn streamed_body(frame: Result<Vec<u8>, std::io::Error>) -> Body {
+        Body::from_stream(futures_util::stream::iter(vec![frame]))
+    }
+
+    fn add_signature_headers(
+        request: &mut Request<Body>,
+        timestamp: i64,
+        delivery: &str,
+        signature: &str,
+    ) {
+        let timestamp = timestamp.to_string();
+        request.headers_mut().insert(
+            crate::config::WEBHOOK_TIMESTAMP_HEADER,
+            HeaderValue::from_str(&timestamp).expect("valid timestamp header"),
+        );
+        request.headers_mut().insert(
+            crate::config::WEBHOOK_DELIVERY_HEADER,
+            HeaderValue::from_str(delivery).expect("valid delivery header"),
+        );
+        request.headers_mut().insert(
+            crate::config::WEBHOOK_SIGNATURE_HEADER,
+            HeaderValue::from_str(signature).expect("valid signature header"),
+        );
+    }
+
+    /// Independent oracle for the signing contract:
+    /// `HMAC-SHA256(secret, "{timestamp}.{delivery}.{body}")`.
+    fn sign(key: &str, timestamp: impl std::fmt::Display, delivery: &str, body: &str) -> String {
+        let mut mac =
+            Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("HMAC accepts any key length");
+        mac.update(format!("{timestamp}.{delivery}.{body}").as_bytes());
+        format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+    }
+
+    /// Issue #6: with neither factor configured the gate must reject every
+    /// request instead of inheriting the legacy unauthenticated path.
+    #[tokio::test]
+    async fn webhook_router_fails_closed_when_no_credentials_are_configured() {
+        let (app, mut rx) = webhook_test_router(None, None);
+        let response = app
+            .oneshot(webhook_request(
+                "/webhook/ha",
+                r#"{"event_type":"state_changed"}"#,
+            ))
+            .await
+            .expect("router responds");
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = to_bytes(response.into_body(), 1024)
+            .await
+            .expect("rejection body reads");
+        assert!(body.is_empty(), "rejection must carry an empty body");
+        assert!(rx.try_recv().is_err(), "no event may be emitted");
+    }
+
+    /// Issue #6: the token factor is enforced, and a correct token still
+    /// reaches the handler and the event channel.
+    #[tokio::test]
+    async fn webhook_router_enforces_token_and_forwards_the_event() {
+        let (app, mut rx) = webhook_test_router(Some(WEBHOOK_TEST_TOKEN), None);
+        let body = r#"{"event_type":"state_changed","data":{}}"#;
+
+        let missing = app
+            .clone()
+            .oneshot(webhook_request("/webhook/ha", body))
+            .await
+            .expect("router responds");
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+
+        let mut wrong = webhook_request("/webhook/ha", body);
+        wrong.headers_mut().insert(
+            crate::config::EVENT_TOKEN_HEADER,
+            HeaderValue::from_static("not-the-token"),
+        );
+        let wrong = app.clone().oneshot(wrong).await.expect("router responds");
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+
+        let mut authorized = webhook_request("/webhook/ha", body);
+        authorized.headers_mut().insert(
+            crate::config::EVENT_TOKEN_HEADER,
+            HeaderValue::from_static(WEBHOOK_TEST_TOKEN),
+        );
+        let response = app.oneshot(authorized).await.expect("router responds");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let event = rx.try_recv().expect("event forwarded to the channel");
+        assert_eq!(event.source, EventSource::HomeAssistant);
+        assert_eq!(event.event_type, "state_changed");
+    }
+
+    /// Issue #6: all four webhook routes sit behind the same gate. Without a
+    /// credential every one answers 401 with an empty body and emits nothing;
+    /// with the correct token every one reaches its handler and the channel.
+    #[tokio::test]
+    async fn webhook_router_gates_every_route_behind_the_token() {
+        let (app, mut rx) = webhook_test_router(Some(WEBHOOK_TEST_TOKEN), None);
+        let routes = [
+            (
+                "/webhook/ha",
+                r#"{"event_type":"state_changed"}"#,
+                EventSource::HomeAssistant,
+                "state_changed",
+            ),
+            (
+                "/webhook/android",
+                r#"{"type":"battery_low"}"#,
+                EventSource::Android,
+                "battery_low",
+            ),
+            (
+                "/webhook/gmail",
+                r#"{"subject":"hello"}"#,
+                EventSource::Gmail,
+                "new_email",
+            ),
+            (
+                "/webhook/calendar",
+                r#"{"summary":"standup"}"#,
+                EventSource::Calendar,
+                "event_update",
+            ),
+        ];
+
+        for (path, payload, source, event_type) in routes {
+            let unauthorized = app
+                .clone()
+                .oneshot(webhook_request(path, payload))
+                .await
+                .expect("router responds");
+            assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED, "{path}");
+            let body = to_bytes(unauthorized.into_body(), 1024)
+                .await
+                .expect("rejection body reads");
+            assert!(body.is_empty(), "{path} rejection must carry an empty body");
+            assert!(
+                rx.try_recv().is_err(),
+                "{path} must not emit without a credential"
+            );
+
+            let mut authorized = webhook_request(path, payload);
+            authorized.headers_mut().insert(
+                crate::config::EVENT_TOKEN_HEADER,
+                HeaderValue::from_static(WEBHOOK_TEST_TOKEN),
+            );
+            let response = app
+                .clone()
+                .oneshot(authorized)
+                .await
+                .expect("router responds");
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+
+            let event = rx.try_recv().expect("event forwarded to the channel");
+            assert_eq!(event.source, source, "{path}");
+            assert_eq!(event.event_type, event_type, "{path}");
+        }
+    }
+
+    /// Issue #6: with both factors configured the gate is an `AND`. The token
+    /// alone leaves the signature headers absent (`401`), the signature alone
+    /// leaves the token absent (`401`), and only the pair reaches the handler.
+    #[tokio::test]
+    async fn webhook_router_requires_both_factors_when_both_are_configured() {
+        let (app, mut rx) =
+            webhook_test_router(Some(WEBHOOK_TEST_TOKEN), Some(WEBHOOK_TEST_SECRET));
+        let body = r#"{"event_type":"state_changed"}"#;
+        let now = chrono::Utc::now().timestamp();
+
+        let mut token_only = webhook_request("/webhook/ha", body);
+        token_only.headers_mut().insert(
+            crate::config::EVENT_TOKEN_HEADER,
+            HeaderValue::from_static(WEBHOOK_TEST_TOKEN),
+        );
+        let token_only = app
+            .clone()
+            .oneshot(token_only)
+            .await
+            .expect("router responds");
+        assert_eq!(token_only.status(), StatusCode::UNAUTHORIZED);
+
+        let signature = sign(WEBHOOK_TEST_SECRET, now, "delivery-and", body);
+        let mut signature_only = webhook_request("/webhook/ha", body);
+        add_signature_headers(&mut signature_only, now, "delivery-and", &signature);
+        let signature_only = app
+            .clone()
+            .oneshot(signature_only)
+            .await
+            .expect("router responds");
+        assert_eq!(signature_only.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            rx.try_recv().is_err(),
+            "neither factor alone may emit an event"
+        );
+
+        let mut both = webhook_request("/webhook/ha", body);
+        add_signature_headers(&mut both, now, "delivery-and", &signature);
+        both.headers_mut().insert(
+            crate::config::EVENT_TOKEN_HEADER,
+            HeaderValue::from_static(WEBHOOK_TEST_TOKEN),
+        );
+        let both = app.oneshot(both).await.expect("router responds");
+        assert_eq!(both.status(), StatusCode::OK);
+        assert!(
+            rx.try_recv().is_ok(),
+            "the token plus signature pair must be forwarded"
+        );
+    }
+
+    /// Issue #6: signature, freshness and the mandatory delivery id.
+    #[tokio::test]
+    async fn webhook_router_verifies_signature_freshness_and_delivery() {
+        let (app, mut rx) = webhook_test_router(None, Some(WEBHOOK_TEST_SECRET));
+        let body = r#"{"event_type":"state_changed"}"#;
+        let now = chrono::Utc::now().timestamp();
+
+        let signed = |delivery: &str, timestamp: i64, payload: &str| {
+            let mut request = webhook_request("/webhook/ha", payload);
+            let signature = sign(WEBHOOK_TEST_SECRET, timestamp, delivery, payload);
+            add_signature_headers(&mut request, timestamp, delivery, &signature);
+            request
+        };
+
+        let valid = app
+            .clone()
+            .oneshot(signed("delivery-valid", now, body))
+            .await
+            .expect("router responds");
+        assert_eq!(valid.status(), StatusCode::OK);
+        assert!(rx.try_recv().is_ok(), "signed event must be forwarded");
+
+        let mut tampered = signed("delivery-tampered", now, body);
+        tampered.headers_mut().insert(
+            crate::config::WEBHOOK_SIGNATURE_HEADER,
+            HeaderValue::from_static(concat!(
+                "sha256=00000000000000000000000000000000",
+                "00000000000000000000000000000000"
+            )),
+        );
+        let tampered = app
+            .clone()
+            .oneshot(tampered)
+            .await
+            .expect("router responds");
+        assert_eq!(tampered.status(), StatusCode::UNAUTHORIZED);
+
+        let stale = now - 3600;
+        let stale = app
+            .clone()
+            .oneshot(signed("delivery-stale", stale, body))
+            .await
+            .expect("router responds");
+        assert_eq!(stale.status(), StatusCode::UNAUTHORIZED);
+
+        let mut missing_delivery = webhook_request("/webhook/ha", body);
+        let timestamp = now.to_string();
+        missing_delivery.headers_mut().insert(
+            crate::config::WEBHOOK_TIMESTAMP_HEADER,
+            HeaderValue::from_str(&timestamp).expect("valid timestamp header"),
+        );
+        let signature = sign(WEBHOOK_TEST_SECRET, now, "delivery-absent", body);
+        missing_delivery.headers_mut().insert(
+            crate::config::WEBHOOK_SIGNATURE_HEADER,
+            HeaderValue::from_str(&signature).expect("valid signature header"),
+        );
+        let missing_delivery = app
+            .oneshot(missing_delivery)
+            .await
+            .expect("router responds");
+        assert_eq!(missing_delivery.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// I-extreme: a signed request whose timestamp sits at `i64::MIN`,
+    /// `i64::MAX` or is not an integer must be rejected without overflowing the
+    /// freshness arithmetic (the dev/test profile has `overflow-checks` on).
+    #[tokio::test]
+    async fn webhook_router_rejects_extreme_and_malformed_timestamps() {
+        let (app, _rx) = webhook_test_router(None, Some(WEBHOOK_TEST_SECRET));
+        let body = r#"{"event_type":"state_changed"}"#;
+
+        for (index, timestamp) in [
+            i64::MIN.to_string(),
+            i64::MAX.to_string(),
+            "not-a-number".to_owned(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let delivery = format!("delivery-extreme-{index}");
+            let mut request = webhook_request("/webhook/ha", body);
+            request.headers_mut().insert(
+                crate::config::WEBHOOK_TIMESTAMP_HEADER,
+                HeaderValue::from_str(&timestamp).expect("valid timestamp header"),
+            );
+            request.headers_mut().insert(
+                crate::config::WEBHOOK_DELIVERY_HEADER,
+                HeaderValue::from_str(&delivery).expect("valid delivery header"),
+            );
+            let signature = sign(WEBHOOK_TEST_SECRET, &timestamp, &delivery, body);
+            request.headers_mut().insert(
+                crate::config::WEBHOOK_SIGNATURE_HEADER,
+                HeaderValue::from_str(&signature).expect("valid signature header"),
+            );
+
+            let response = app.clone().oneshot(request).await.expect("router responds");
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "timestamp {timestamp:?} must be rejected"
+            );
+        }
+    }
+
+    /// Issue #6: a replayed delivery id is rejected with 409 Conflict.
+    #[tokio::test]
+    async fn webhook_router_rejects_a_replayed_delivery() {
+        let (app, _rx) = webhook_test_router(None, Some(WEBHOOK_TEST_SECRET));
+        let body = r#"{"event_type":"state_changed"}"#;
+        let now = chrono::Utc::now().timestamp();
+        let build = || {
+            let mut request = webhook_request("/webhook/ha", body);
+            let signature = sign(WEBHOOK_TEST_SECRET, now, "delivery-replayed", body);
+            add_signature_headers(&mut request, now, "delivery-replayed", &signature);
+            request
+        };
+
+        let first = app.clone().oneshot(build()).await.expect("router responds");
+        assert_eq!(first.status(), StatusCode::OK);
+
+        let replay = app.oneshot(build()).await.expect("router responds");
+        assert_eq!(replay.status(), StatusCode::CONFLICT);
+    }
+
+    /// Issue #6: the gate itself applies the 2 MiB ceiling while buffering the
+    /// body, so an oversized request is rejected before the handler runs.
+    ///
+    /// The signature is deliberately wrong: with the gate's ceiling in place
+    /// the size check answers 413, while a gate that dropped its ceiling would
+    /// buffer the body, fail the signature check and answer 401. The status
+    /// therefore identifies the gate implementation, not axum's own 2 MiB
+    /// `BareJson` limit (unreachable here because the gate rejects first).
+    #[tokio::test]
+    async fn webhook_router_rejects_a_body_over_two_mebibytes() {
+        let (app, mut rx) = webhook_test_router(None, Some(WEBHOOK_TEST_SECRET));
+        let body = "x".repeat(WEBHOOK_BODY_LIMIT + 1);
+        let now = chrono::Utc::now().timestamp();
+
+        let mut request = webhook_request("/webhook/ha", &body);
+        add_signature_headers(
+            &mut request,
+            now,
+            "delivery-oversize",
+            WEBHOOK_TEST_BAD_SIGNATURE,
+        );
+
+        let response = app.oneshot(request).await.expect("router responds");
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(
+            rx.try_recv().is_err(),
+            "an oversized request must not emit an event"
+        );
+    }
+
+    /// Issue #6 / I64-C: the ceiling holds on the declared size before any byte
+    /// is buffered and on what is actually streamed otherwise. Only a real
+    /// length-limit overflow is a 413; a stream read failure is a transport
+    /// fault and stays 400 like `jarvis_core::BareJson`. No case reaches the
+    /// handler or the channel — the signature below is wrong on purpose, so a
+    /// request that reached the signature check would answer 401 instead.
+    #[tokio::test]
+    async fn webhook_router_classifies_body_buffer_failures() {
+        let (app, mut rx) = webhook_test_router(None, Some(WEBHOOK_TEST_SECRET));
+        let now = chrono::Utc::now().timestamp();
+
+        let mut declared = webhook_request("/webhook/ha", "x");
+        declared.headers_mut().insert(
+            CONTENT_LENGTH,
+            HeaderValue::from_str(&(WEBHOOK_BODY_LIMIT + 1).to_string())
+                .expect("valid content length header"),
+        );
+        add_signature_headers(
+            &mut declared,
+            now,
+            "delivery-declared-oversize",
+            WEBHOOK_TEST_BAD_SIGNATURE,
+        );
+        let response = app
+            .clone()
+            .oneshot(declared)
+            .await
+            .expect("router responds");
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(
+            rx.try_recv().is_err(),
+            "a declared oversized body must not emit an event"
+        );
+
+        let oversize = streamed_body(Ok(vec![b'x'; WEBHOOK_BODY_LIMIT + 1]));
+        let mut request = webhook_request_with_body("/webhook/ha", oversize);
+        add_signature_headers(
+            &mut request,
+            now,
+            "delivery-stream-oversize",
+            WEBHOOK_TEST_BAD_SIGNATURE,
+        );
+        let response = app.clone().oneshot(request).await.expect("router responds");
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(
+            rx.try_recv().is_err(),
+            "a streamed oversized body must not emit an event"
+        );
+
+        let broken = streamed_body(Err(std::io::Error::other("stream read failure")));
+        let mut request = webhook_request_with_body("/webhook/ha", broken);
+        add_signature_headers(
+            &mut request,
+            now,
+            "delivery-stream-broken",
+            WEBHOOK_TEST_BAD_SIGNATURE,
+        );
+        let response = app.oneshot(request).await.expect("router responds");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            rx.try_recv().is_err(),
+            "a failed body read must not emit an event"
+        );
+    }
+
+    /// Issue #6: the replay key is `[A-Za-z0-9_-]{1,128}`. The `.` used to join
+    /// the signed message fields is rejected so two different
+    /// `(timestamp, delivery)` pairs can never share one signed message.
+    #[test]
+    fn valid_delivery_accepts_only_the_safe_charset_and_length() {
+        let max_len = "a".repeat(WEBHOOK_DELIVERY_MAX_LEN);
+        for accepted in ["d", "delivery-1", "A_b-9", max_len.as_str()] {
+            assert!(valid_delivery(accepted), "{accepted:?} must be accepted");
+        }
+        let too_long = "a".repeat(WEBHOOK_DELIVERY_MAX_LEN + 1);
+        for rejected in [
+            "",
+            "delivery.1",
+            "delivery 1",
+            "delivery/1",
+            "délivery",
+            too_long.as_str(),
+        ] {
+            assert!(!valid_delivery(rejected), "{rejected:?} must be rejected");
+        }
+    }
+
+    /// The replay table is a hard-bounded structure: it evicts the oldest
+    /// entry instead of growing past `WEBHOOK_REPLAY_CAPACITY`.
+    #[test]
+    fn webhook_auth_replay_table_stays_bounded_and_evicts_the_oldest() {
+        let auth = WebhookAuth::new(Some(WEBHOOK_TEST_TOKEN.to_owned()), None);
+        for index in 0..WEBHOOK_REPLAY_CAPACITY {
+            assert!(auth.accept_delivery(&format!("delivery-{index}")));
+        }
+        {
+            let seen = auth.seen_deliveries.lock().expect("replay mutex");
+            assert_eq!(seen.len(), WEBHOOK_REPLAY_CAPACITY);
+        }
+
+        assert!(auth.accept_delivery("delivery-overflow"));
+        {
+            let seen = auth.seen_deliveries.lock().expect("replay mutex");
+            assert_eq!(seen.len(), WEBHOOK_REPLAY_CAPACITY);
+            assert!(
+                !seen.contains_key("delivery-0"),
+                "the oldest delivery must be evicted, not the table grown"
+            );
+        }
+        assert!(
+            auth.accept_delivery("delivery-0"),
+            "an evicted delivery id is accepted again"
+        );
     }
 }

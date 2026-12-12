@@ -112,14 +112,14 @@ fn submit_event(
 /// Middleware state for the optional `/v1/events` token gate.
 ///
 /// Deliberately not `Debug`: the configured token must never appear in a log
-/// or trace record.
+/// or trace record. Shared with the 8085 webhook gate in `normalizer.rs`.
 #[derive(Clone)]
-struct AuthState {
+pub(crate) struct AuthState {
     token: Option<String>,
 }
 
 impl AuthState {
-    fn new(token: Option<&str>) -> Self {
+    pub(crate) fn new(token: Option<&str>) -> Self {
         Self {
             token: token
                 .map(str::trim)
@@ -127,10 +127,15 @@ impl AuthState {
                 .map(str::to_owned),
         }
     }
+
+    /// `true` when a token is configured, i.e. the token factor is enforced.
+    pub(crate) fn is_configured(&self) -> bool {
+        self.token.is_some()
+    }
 }
 
 /// Extract and verify the presented token for an ingress request.
-fn header_token_allowed<T>(auth: &AuthState, request: &axum::http::Request<T>) -> bool {
+pub(crate) fn header_token_allowed<T>(auth: &AuthState, request: &axum::http::Request<T>) -> bool {
     let provided = request
         .headers()
         .get(EVENT_TOKEN_HEADER)
