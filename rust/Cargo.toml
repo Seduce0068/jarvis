@@ -129,6 +129,8 @@ uuid = { version = "1.29", features = ["serde", "v4"] }
 
 # Crypto
 sha2 = "0.10"
+# hmac 0.13 は digest 0.11 系で sha2 0.10 と型が合わないため 0.12 系に固定する。
+hmac = "0.12"
 hex = "0.4"
 
 # Testing

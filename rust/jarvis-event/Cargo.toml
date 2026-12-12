@@ -55,11 +55,17 @@ tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 futures-util = { workspace = true }
 
 # Secrets
+hmac = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
 
 # Metrics
 metrics-exporter-prometheus = { workspace = true }
 
 [dev-dependencies]
+# `oneshot` for the webhook Router integration tests; already present
+# transitively via axum 0.7.
+tower = { version = "0.5", features = ["util"] }
 # mockall / proptest は参照0のため削除（workspace 宣言も削除）。
 # 再導入時は workspace と同時に宣言する。
 
