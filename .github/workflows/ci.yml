@@ -24,7 +24,7 @@ jobs:
     # I84-A: 共通指示 §5 により参照はタグ `v1` にピン留めする（互換更新はタグの
     # 付け替え、破壊的変更は v2 を切る方針）。タグ自体は可変なので、監査用に
     # 現行の解決先をここへ記録する。
-    # 2026-12-10 確認: refs/tags/v1 -> 4d9f8ca0f95683c0e721a6295844064228b1e746
+    # 2026-12-12 確認: refs/tags/v1 -> e2da74e1b0219640e394b0466e1d1321ae5a17e1
     #   (Seduce0068/workflows, commit "fix(rust-gates): pass GITHUB_TOKEN to
     #   the extra gates step", 2026-12-10)。旧 v1 は be00108
     #   (v1-pre-move-20261210 タグとして退避)
