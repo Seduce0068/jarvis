@@ -334,6 +334,10 @@ pub struct EventConfig {
     /// this and [`Self::webhook_signing_secret`] are both unset the gate
     /// rejects every webhook request (fail-closed). A configured but blank
     /// value aborts startup.
+    ///
+    /// INVARIANT: when both this and [`Self::webhook_signing_secret`] are set
+    /// the gate requires both (`AND`); per-route factor selection is not
+    /// supported, so a route can never be configured to accept one factor only.
     #[serde(default)]
     pub webhook_token: Option<String>,
     /// Optional HMAC-SHA256 secret for the four 8085 webhook endpoints. When
@@ -341,6 +345,7 @@ pub struct EventConfig {
     /// `x-jarvis-event-signature` are mandatory and a replayed delivery id is
     /// rejected. `JARVIS_EVENT_WEBHOOK_SIGNING_SECRET` maps here through the
     /// figment env prefix; a configured but blank value aborts startup.
+    /// Requires the same `AND` with [`Self::webhook_token`] as described there.
     #[serde(default)]
     pub webhook_signing_secret: Option<String>,
     /// Context backend selection. Missing/legacy configs stay on `in_process`.

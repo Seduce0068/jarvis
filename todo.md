@@ -344,7 +344,11 @@ generated:
   - **2026-11-18 完了**: bounded(1024) + try_send + warn&drop に統一。
     sources.rs の型変更で unbounded ブリッジも除去済み（grep 0件）。
   - （解消済み）旧状態: `normalizer.rs` の unbounded channel と send 失敗握り潰し。bounded(1024) + try_send + warn&drop を導入。
-- [ ] **P1-12** Webhook 4ルートに認証・署名検証なし（A-M3）
+- [x] **P1-12** Webhook 4ルートに認証・署名検証なし（A-M3）
+  - **2026-12-12 完了（PR #18）**: 4ルート共通トークン（`x-jarvis-event-token`）
+    と HMAC-SHA256 署名（`timestamp.delivery.body`、±300 秒）、リプレイ拒否
+    （600 秒・409）、2 MiB 上限（413）、未設定時 401 の fail-closed を実装。
+    両方設定時は AND。レート制限は未実装（Tailscale 外公開時に再評価）。
   - **2026-11-19 設計調査**: 4ソースの送信実体は repo 内で未確認。案A（4ルート共通の `webhook_token`、ヘッダ `x-jarvis-event-token` 再利用、未設定なら従来どおりオープン）を最小案として推奨。Gmail/Calendar が Pub/Sub push なら OIDC JWT 検証が別途必要。ハードニング候補: レート制限・timestamp/nonce・HMAC・ボディサイズ上限・strict fail-closed・401/429 メトリクス。
   - **ユーザー確認が必要**: 実機 8085 の公開範囲、4ルートの実際の送信者、共通/ルート別 secret の選択、admin_token からの暗黙継承の有無、HMAC 等を今すぐ入れるか、BWS secret 名とローテ方針、strict モード要否。
   - **2026-11-18 判断記録済み（未実装）**: [設計記録](docs/integration/remaining-tasks.md)
